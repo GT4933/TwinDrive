@@ -20,8 +20,12 @@ from tqdm import tqdm
 
 from src.models.twindrive_v1 import TwinDriveV1
 from src.models.twindrive_v2 import TwinDriveV2, TwinDriveV2LaneFix
-from src.utils.dataset import TwinLiteNetDataset
+from src.utils.dataset import TwinDriveTrainingDataset, TwinLiteNetDataset
 from src.utils.metrics import BinarySegMetric
+from src.utils.semantic_supervision import add_semantic_arguments
+from src.utils.pseudo_supervision import add_pseudo_arguments, resolve_pseudo_arguments, pseudo_suffix
+from src.utils.split_data import ROOT as DATA_ROOT
+from src.utils.check_processed import verify
 
 ARCHS = {"v1": TwinDriveV1, "v2": TwinDriveV2, "v2lf": TwinDriveV2LaneFix}
 
@@ -84,36 +88,44 @@ class TwinLiteLoss(nn.Module):
         # > 0 turns the lane BCE into focal BCE: easy (mostly background) pixels are down-weighted by (1 - p_t)^gamma
         self.lane_focal_gamma = lane_focal_gamma
 
-    def _gated(self, logits, targets, valids, overlap, overlap_weight, focal_gamma=0.0):
+    def _gated(self, logits, targets, valids, overlap, overlap_weight, focal_gamma=0.0,
+               *, normalize_fractional=False):
         """
         Per-image BCE (or focal BCE) + overlap loss, averaged over the images whose labels exist (weighted by
-        valids). Pixels labelled TwinLiteNetDataset.LANE_IGNORE (uncertain pseudo labels) are left out of both terms.
+        valids). Void pixels and unsupported targets are left out of both terms.
         """
         keep = (targets != TwinLiteNetDataset.LANE_IGNORE).float()
         targets = targets.clamp(max=1).float() * keep
         pixel_bce = self.bce(logits, targets)
         if focal_gamma > 0:
             pixel_bce = (1 - torch.exp(-pixel_bce)) ** focal_gamma * pixel_bce   # exp(-BCE) = p_t
-        bce = (pixel_bce * keep).sum(dim=(1, 2)) / keep.sum(dim=(1, 2)).clamp(min=1.0)
+        count = keep.sum(dim=(1, 2))
+        bce = (pixel_bce * keep).sum(dim=(1, 2)) / count.clamp(min=1.0)
         # Ignored pixels get a large negative logit, i.e. probability 0, so they add nothing to the overlap term
-        overlap_logits = logits.masked_fill(keep == 0, -1e4)
+        overlap_logits = logits.float().masked_fill(keep == 0, -1e4)
         per_image = bce + overlap_weight * overlap(overlap_logits, targets, reduce=False)
-        if valids is None:
-            return per_image.mean()
-        # Prevent division by zero if entire batch happens to be IDD
-        return (per_image * valids).sum() / torch.clamp(valids.sum(), min=1.0)
+        weights = (count > 0).float()
+        if valids is not None:
+            weights = weights * valids
+        total = weights.sum()
+        if normalize_fractional:
+            # Even one semantic-only frame has a valid denominator below one.
+            total = torch.where(total > 0, total, torch.ones_like(total))
+        else:
+            # Keep the original reduction for lane pseudo-labels and ego masks.
+            total = total.clamp(min=1.0)
+        return (per_image * weights).sum() / total
 
     def forward(self, pred_drivable, pred_lanes, target_drivable, target_lanes, lane_valids=None,
-                pred_ego=None, target_ego=None):
+                pred_ego=None, target_ego=None, *, road_weights=None):
         # Heads output (B, 1, H, W) logits; drop the channel dim to match (B, H, W) targets
         drivable_logits = pred_drivable.squeeze(1)
 
         # ---------------------------------------------------
-        # Drivable Area Loss (Supervised across ALL frames)
+        # Relative road weights apply to the complete per-image BCE + Dice term.
         # ---------------------------------------------------
-        loss_drivable_bce = self.bce(drivable_logits, target_drivable.float()).mean()
-        loss_drivable_dice = self.dice(drivable_logits, target_drivable, reduce=True)
-        losses = {"drivable": loss_drivable_bce + loss_drivable_dice}
+        losses = {"drivable": self._gated(drivable_logits, target_drivable, road_weights, self.dice, 1.0,
+                                          normalize_fractional=True)}
 
         # ---------------------------------------------------
         # Lane Line Loss (Domain-Gated via Selective Masking)
@@ -157,10 +169,11 @@ def unpack(batch, device):
     ego = batch[4].to(device, non_blocking=True) if len(batch) > 4 else None
     return images, drivable, lanes, valids, ego
 
-def compute_losses(model, criterion, images, drivable, lanes, valids, ego):
+def compute_losses(model, criterion, images, drivable, lanes, valids, ego, *, road_weights=None):
     outputs = model(images)
     pred_ego = outputs[2] if len(outputs) > 2 else None
-    return outputs, criterion(outputs[0], outputs[1], drivable, lanes, valids, pred_ego, ego)
+    return outputs, criterion(outputs[0], outputs[1], drivable, lanes, valids, pred_ego, ego,
+                              road_weights=road_weights)
 
 # ---------------------------------------------------------
 # 2. Validation Pass (dataset-level metrics, reported per domain)
@@ -221,7 +234,26 @@ def subset(dataset, max_samples, seed=0):
     g = torch.Generator().manual_seed(seed)
     return Subset(dataset, torch.randperm(len(dataset), generator=g)[:max_samples].tolist())
 
+def check_resume_options(saved_args, args):
+    # Older runs gave all road targets equal weight.
+    options = [("epochs", None), ("arch", "v1"), ("semantic_weight", 1.0), ("pseudo_lanes", False)]
+    if args.pseudo_lanes:
+        options.extend([("pseudo_dir", "masks_lanes_pseudo"), ("pseudo_weight", 0.5)])
+    for key, default in options:
+        saved = saved_args.get(key, default)
+        if saved != getattr(args, key):
+            flag = "--" + key.replace("_", "-")
+            raise ValueError(f"Resume requires {flag} {saved} to match the checkpoint. "
+                             f"Received {flag} {getattr(args, key)}.")
+    if args.yolop_review != saved_args.get("yolop_review"):
+        raise ValueError("YOLOP review differs from the checkpoint. Start a fresh run.")
+
+
 def train(args):
+    report = verify(pseudo=args.pseudo_dir if args.pseudo_lanes else None)
+    if args.pseudo_lanes:
+        print(f"IDD lane teacher         : {args.pseudo_dir} | weight {args.pseudo_weight} "
+              f"| eligible masks {report['pseudo_train'].get('supervised', 0)}")
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     use_amp = device.type == "cuda"
     with_ego = args.arch in ("v2", "v2lf")
@@ -236,11 +268,13 @@ def train(args):
 
     os.makedirs(args.out_dir, exist_ok=True)
 
-    train_dataset = subset(TwinLiteNetDataset(data_dir="data/processed/train", is_train=True, with_ego=with_ego,
-                                              geometric_aug=args.geometric_aug, pseudo_lanes=args.pseudo_lanes,
-                                              pseudo_weight=args.pseudo_weight, pseudo_dir_name=args.pseudo_dir),
-                           args.max_train_samples)
-    val_dataset = subset(TwinLiteNetDataset(data_dir="data/processed/val", is_train=False, with_ego=with_ego),
+    train_dataset = TwinDriveTrainingDataset(
+        DATA_ROOT / "train", with_ego=with_ego, semantic_weight=args.semantic_weight,
+        geometric_aug=args.geometric_aug, pseudo_lanes=args.pseudo_lanes,
+        pseudo_weight=args.pseudo_weight, pseudo_dir_name=args.pseudo_dir)
+    print(f"Semantic road weight     : {args.semantic_weight} | eligible training images {len(train_dataset)}")
+    train_dataset = subset(train_dataset, args.max_train_samples)
+    val_dataset = subset(TwinLiteNetDataset(data_dir=DATA_ROOT / "val", is_train=False, with_ego=with_ego),
                          args.max_val_samples)
     print(f"Dataset Allocation       : {len(train_dataset)} Train | {len(val_dataset)} Val")
 
@@ -281,11 +315,7 @@ def train(args):
             raise FileNotFoundError(f"Resume checkpoint '{args.resume}' not found")
         print(f"Resuming from            : '{args.resume}'")
         checkpoint = torch.load(args.resume, map_location=device)
-        for key in ("epochs", "arch"):
-            saved = checkpoint['args'].get(key, "v1" if key == "arch" else None)
-            if saved != getattr(args, key):
-                raise ValueError(f"Checkpoint was trained with --{key} {saved}; resuming with --{key} "
-                                 f"{getattr(args, key)} would not continue the same run. Pass --{key} {saved}.")
+        check_resume_options(checkpoint["args"], args)
         model.load_state_dict(checkpoint['model_state_dict'])
         optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
         scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
@@ -309,14 +339,16 @@ def train(args):
 
             pbar = tqdm(train_loader, desc=f"Epoch {epoch:02d}/{args.epochs:02d}", leave=False)
 
-            for batch in pbar:
+            for batch, road_weights in pbar:
                 images, drivable_masks, lane_masks, lane_valids, ego_masks = unpack(batch, device)
+                road_weights = road_weights.to(device, non_blocking=True)
 
                 optimizer.zero_grad()
 
                 # Cast forward pass to mixed precision
                 with torch.amp.autocast(device.type, enabled=use_amp):
-                    _, losses = compute_losses(model, criterion, images, drivable_masks, lane_masks, lane_valids, ego_masks)
+                    _, losses = compute_losses(model, criterion, images, drivable_masks, lane_masks,
+                                               lane_valids, ego_masks, road_weights=road_weights)
                     loss = weighting(losses)
 
                 # Scaled backward pass
@@ -375,7 +407,7 @@ def train(args):
     print(f"Training Complete! Best score {best_score:.4f} -> '{best_path}'")
     print("=" * 65)
 
-if __name__ == "__main__":
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description="Train TwinDrive (dual-head drivable + lane segmentation)")
     parser.add_argument("--arch", choices=sorted(ARCHS), default="v1",
                         help="v1 = original TwinDrive; v2 = skip decoders, stride 8, HFF, coordinate attention, ego head")
@@ -383,7 +415,8 @@ if __name__ == "__main__":
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--lr", type=float, default=5e-4, help="Peak LR (matches the base paper's 5e-4)")
     parser.add_argument("--workers", type=int, default=4)
-    parser.add_argument("--out-dir", type=str, default="twin/weights")
+    parser.add_argument("--out-dir", type=str, help="Checkpoint and log directory")
+    add_semantic_arguments(parser)
     parser.add_argument("--resume", type=str, default="", help="Path to latest_model.pth to continue a run")
     parser.add_argument("--lane-loss", choices=["dice", "tversky"], default="dice",
                         help="Overlap term of the lane loss (tversky uses alpha=0.7 on FP, beta=0.3 on FN)")
@@ -394,12 +427,17 @@ if __name__ == "__main__":
                         help="> 0 uses focal BCE for lanes (base paper uses 2); 0 = plain BCE")
     parser.add_argument("--task-weighting", choices=["fixed", "uncertainty"], default="fixed")
     parser.add_argument("--geometric-aug", action="store_true", help="Random scale/shift/rotate augmentation")
-    parser.add_argument("--pseudo-lanes", action="store_true",
-                        help="Supervise IDD lanes with teacher pseudo labels (run utils/make_pseudo_lanes.py first)")
-    parser.add_argument("--pseudo-weight", type=float, default=0.5, help="Loss weight of pseudo-labelled IDD frames")
-    parser.add_argument("--pseudo-dir", default="masks_lanes_pseudo",
-                        help="Pseudo-label folder: masks_lanes_pseudo (self-training) or masks_lanes_pseudo_yolop")
+    add_pseudo_arguments(parser)
     parser.add_argument("--init-weights", type=str, default="", help="Start from a trained checkpoint (fine-tuning)")
     parser.add_argument("--max-train-samples", type=int, default=None, help="Random subset size, for smoke tests")
     parser.add_argument("--max-val-samples", type=int, default=None, help="Random subset size, for smoke tests")
-    train(parser.parse_args())
+    args = parser.parse_args(argv)
+    resolve_pseudo_arguments(parser, args)
+    if args.out_dir is None:
+        args.out_dir = "twin/weights_baseline" if args.semantic_weight == 0 else "twin/weights"
+        args.out_dir += pseudo_suffix(args)
+    return args
+
+
+if __name__ == "__main__":
+    train(parse_args())

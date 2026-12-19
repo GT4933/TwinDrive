@@ -18,6 +18,7 @@ from tqdm import tqdm
 
 from src.utils.dataset import TwinLiteNetDataset
 from src.utils.metrics import BinarySegMetric
+from src.utils.split_data import ROOT as DATA_ROOT, SEMANTIC_PREFIX
 
 
 def build_model(arch, weights, device):
@@ -55,11 +56,15 @@ def build_model(arch, weights, device):
     return model.to(device).eval(), transform, to_binary
 
 
-def evaluate(arch, weights, data_dir="data/processed/val", batch_size=8, workers=4):
+def evaluate(arch, weights, data_dir=str(DATA_ROOT / "val"), batch_size=8, workers=4):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model, transform, to_binary = build_model(arch, weights, device)
     with_ego = arch in ("v2", "v2lf")
     dataset = TwinLiteNetDataset(data_dir=data_dir, is_train=False, transform=transform, with_ego=with_ego)
+    semantic_count = sum(name.startswith(SEMANTIC_PREFIX) for name in dataset.filenames)
+    if semantic_count and semantic_count != len(dataset):
+        raise ValueError("Evaluate semantic road masks separately using g3/val_semantic")
+    semantic_road = BinarySegMetric()
     loader = DataLoader(dataset, batch_size=batch_size, shuffle=False, num_workers=workers, pin_memory=True)
 
     da_bdd, da_idd, ll_bdd, ego_bdd = BinarySegMetric(), BinarySegMetric(), BinarySegMetric(), BinarySegMetric()
@@ -68,6 +73,9 @@ def evaluate(arch, weights, data_dir="data/processed/val", batch_size=8, workers
             images, drivable_masks, lane_masks, lane_valids = batch[:4]
             outputs = model(images.to(device))
             d_pred, l_pred = to_binary(outputs[0]).cpu(), to_binary(outputs[1]).cpu()
+            if semantic_count:
+                semantic_road.update(d_pred, drivable_masks)
+                continue
             is_bdd = lane_valids > 0.5
             if is_bdd.any():
                 da_bdd.update(d_pred[is_bdd], drivable_masks[is_bdd])
@@ -80,6 +88,8 @@ def evaluate(arch, weights, data_dir="data/processed/val", batch_size=8, workers
     print("=" * 65)
     print(f"  {arch} | {weights} | {len(dataset)} images from {data_dir}")
     print("-" * 65)
+    if semantic_road.num_pixels():
+        print(f"  BDD semantic road | mIoU {semantic_road.miou():.4f} | IoU {semantic_road.iou():.4f}")
     if da_bdd.num_pixels():
         print(f"  BDD  drivable : mIoU {da_bdd.miou():.4f} | IoU {da_bdd.iou():.4f} | acc {da_bdd.pixel_accuracy():.4f}")
         print(f"  BDD  lanes    : IoU  {ll_bdd.iou():.4f} | recall (paper 'acc') {ll_bdd.recall():.4f}")
@@ -96,7 +106,7 @@ if __name__ == "__main__":
     parser.add_argument("--arch", choices=["v1", "twin", "v2", "v2lf", "base"], required=True,
                         help="v1/twin = TwinDrive v1, v2 = TwinDrive v2, v2lf = v2 with full-res lane head, base = TwinLiteNet")
     parser.add_argument("--weights", type=str, required=True)
-    parser.add_argument("--data-dir", type=str, default="data/processed/val")
+    parser.add_argument("--data-dir", type=str, default=str(DATA_ROOT / "val"))
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--workers", type=int, default=4)
     args = parser.parse_args()

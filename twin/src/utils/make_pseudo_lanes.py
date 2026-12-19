@@ -6,7 +6,7 @@ model, keeping only pixels the teacher is confident about:
       0 = not lane    (teacher probability < --lo)
     128 = ignore      (everything in between; excluded from the loss)
 
-Output: data/processed/train/masks_lanes_pseudo/<same filename>. Train with `train.py --pseudo-lanes`.
+Output: data/processed/g3/train/masks_lanes_pseudo/<same filename>. Train with `train.py --pseudo-lanes`.
 There is no IDD lane ground truth, so pseudo-label quality cannot be measured, only inspected visually.
 
 Run from the repo root:
@@ -15,6 +15,12 @@ Run from the repo root:
 import os
 import sys
 import argparse
+from pathlib import Path
+
+if __package__:
+    from .split_data import ROOT as DATA_ROOT
+else:
+    from split_data import ROOT as DATA_ROOT
 
 os.environ.setdefault("NO_ALBUMENTATIONS_UPDATE", "1")
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
@@ -39,6 +45,8 @@ def load_teacher(path, device):
 
 
 def main(args):
+    if Path(args.split_dir).resolve().name != "train":
+        raise ValueError("Pseudo labels are training-only. Pass the train directory.")
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     teacher = load_teacher(args.teacher, device)
     img_dir = os.path.join(args.split_dir, "images")
@@ -72,7 +80,7 @@ def main(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Teacher-generated lane pseudo labels for IDD-Lite")
     parser.add_argument("--teacher", required=True, help="Checkpoint of a model trained with BDD lane labels")
-    parser.add_argument("--split-dir", default="data/processed/train")
+    parser.add_argument("--split-dir", default=str(DATA_ROOT / "train"))
     parser.add_argument("--hi", type=float, default=0.9, help="Probability above which a pixel is labelled lane")
     parser.add_argument("--lo", type=float, default=0.1, help="Probability below which a pixel is labelled not-lane")
     main(parser.parse_args())

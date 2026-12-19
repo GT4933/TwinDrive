@@ -17,6 +17,7 @@ for p in [ROOT, os.path.join(ROOT, "twin"), os.path.join(ROOT, "base_paper")]:
 from src.models.twindrive_v1 import TwinDriveV1
 from src.models.twindrive_v2 import TwinDriveV2, TwinDriveV2LaneFix
 from src.postprocess.trajectory import TrajectoryEngine
+from src.utils.split_data import ROOT as DATA_ROOT
 
 try:
     from base_paper.model.TwinLite import TwinLiteNet as BaseTwinLiteNet
@@ -214,7 +215,7 @@ class ADASInferencePipeline:
 
 
 def run_batch_inference(
-    source_dir="data/processed/val/images",
+    source_dir=str(DATA_ROOT / "val/images"),
     output_dir="twin/outputs/predictions",
     max_samples=10,
     random_sample=False,
@@ -326,7 +327,7 @@ def run_video_inference(video_path, output_path, weights_path="twin/weights/best
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="TwinDrive Real-Time ADAS Telemetry Engine")
-    parser.add_argument("--source", type=str, default="data/processed/val/images")
+    parser.add_argument("--source", type=str, default=str(DATA_ROOT / "val/images"))
     parser.add_argument("--output", type=str, default="twin/outputs/predictions")
     parser.add_argument("--samples", type=int, default=10)
     parser.add_argument("--random", action="store_true", help="Sample images randomly rather than alphabetically")

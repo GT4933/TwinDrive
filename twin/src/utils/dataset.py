@@ -5,6 +5,14 @@ import cv2
 import torch
 from torch.utils.data import Dataset, DataLoader
 from PIL import Image
+if __package__:
+    from .split_data import SEMANTIC_PREFIX, YOLOP
+    from .pseudo_supervision import resolve_pseudo_weight, yolop_exclusions
+    from .semantic_supervision import DEFAULT_SEMANTIC_WEIGHT, validate_semantic_weight
+else:
+    from split_data import SEMANTIC_PREFIX, YOLOP
+    from pseudo_supervision import resolve_pseudo_weight, yolop_exclusions
+    from semantic_supervision import DEFAULT_SEMANTIC_WEIGHT, validate_semantic_weight
 
 # Skip albumentations' online version check: on Windows every DataLoader worker re-imports this module
 os.environ.setdefault("NO_ALBUMENTATIONS_UPDATE", "1")
@@ -31,15 +39,15 @@ class TwinLiteNetDataset(Dataset):
     Reads images, drivable area masks, and lane masks.
     Applies real-time spatial and pixel-level augmentations.
     """
-    # Lane-mask value for pixels the loss must ignore (uncertain pseudo labels); metrics only use BDD frames
+    # Ignore value in tensors for void pixels, unsupported heads and uncertain pseudo labels.
     LANE_IGNORE = 255
 
     def __init__(self, data_dir, image_size=(640, 360), is_train=True, transform=None,
-                 with_ego=False, geometric_aug=False, pseudo_lanes=False, pseudo_weight=0.5,
+                 with_ego=False, geometric_aug=False, pseudo_lanes=False, pseudo_weight=None,
                  pseudo_dir_name="masks_lanes_pseudo"):
         """
         Args:
-            data_dir (str): Path to either 'data/processed/train' or 'data/processed/val'
+            data_dir (str): Path to either 'data/processed/g3/train' or 'data/processed/g3/val'
             image_size (tuple): Format (width, height) to resize inputs
             is_train (bool): Active state for training augmentations
             transform (albumentations.Compose): Custom transforms to apply
@@ -47,7 +55,7 @@ class TwinLiteNetDataset(Dataset):
             geometric_aug (bool): Add random scale/shift/rotate (like the base paper's random_perspective)
             pseudo_lanes (bool): Supervise IDD lanes with teacher pseudo labels from masks_lanes_pseudo/
                 (built by make_pseudo_lanes.py); uncertain pixels become LANE_IGNORE
-            pseudo_weight (float): lane_valid for pseudo-labelled IDD frames (< 0.5 keeps them out of BDD metrics)
+            pseudo_weight (float): per-image lane weight (YOLOP 0.25, self-training 0.5, zero disables)
             pseudo_dir_name (str): folder of pseudo labels inside data_dir (masks_lanes_pseudo = self-training,
                 masks_lanes_pseudo_yolop = YOLOP + OpenCV teacher)
         """
@@ -64,10 +72,15 @@ class TwinLiteNetDataset(Dataset):
         self.ego_dir = os.path.join(data_dir, "masks_ego")
         if with_ego and not os.path.isdir(self.ego_dir):
             raise FileNotFoundError(f"'{self.ego_dir}' not found; run twin/src/utils/make_ego_masks.py first")
-        self.pseudo_lanes = pseudo_lanes
-        self.pseudo_weight = pseudo_weight
+        if pseudo_lanes and not is_train:
+            raise ValueError("Pseudo labels are training-only")
+        if os.path.basename(os.path.normpath(pseudo_dir_name)).casefold() == YOLOP.casefold():
+            pseudo_dir_name = YOLOP
+        self.pseudo_weight = resolve_pseudo_weight(pseudo_weight, pseudo_dir_name)
+        self.pseudo_lanes = pseudo_lanes and self.pseudo_weight > 0
+        self.lane_exclusions = yolop_exclusions() if self.pseudo_lanes and pseudo_dir_name == YOLOP else frozenset()
         self.pseudo_dir = os.path.join(data_dir, pseudo_dir_name)
-        if pseudo_lanes and not os.path.isdir(self.pseudo_dir):
+        if self.pseudo_lanes and not os.path.isdir(self.pseudo_dir):
             raise FileNotFoundError(f"'{self.pseudo_dir}' not found; run make_pseudo_lanes.py or make_yolop_lanes.py first")
         
         # Load and align all filenames
@@ -91,9 +104,9 @@ class TwinLiteNetDataset(Dataset):
 
         if self.is_train:
             # Geometric variety: the same affine warp is applied to the image and every mask
-            # (masks use nearest-neighbour, so labels stay strictly 0/1)
+            # Padding has no annotation. Nearest-neighbour preserves 0/1/ignore.
             geometric = [A.Affine(scale=(0.75, 1.25), translate_percent=(-0.1, 0.1), rotate=(-10, 10),
-                                  border_mode=cv2.BORDER_CONSTANT, fill=0, fill_mask=0, p=0.5)] \
+                                  border_mode=cv2.BORDER_CONSTANT, fill=0, fill_mask=self.LANE_IGNORE, p=0.5)] \
                 if self.geometric_aug else []
             # Training augmentations simulating rain, lens flare, and camera noise
             return A.Compose([
@@ -140,22 +153,31 @@ class TwinLiteNetDataset(Dataset):
         drivable_mask = cv2.imread(drivable_path, cv2.IMREAD_GRAYSCALE)
         lanes_mask = cv2.imread(lanes_path, cv2.IMREAD_GRAYSCALE)
         
-        # Pre-process masks to strict binary formats: 1 where active, 0 where inactive
-        _, drivable_mask = cv2.threshold(drivable_mask, 127, 1, cv2.THRESH_BINARY)
+        semantic = filename.startswith(SEMANTIC_PREFIX)
+        is_idd = filename.startswith("idd_lite_")
+        if semantic or is_idd:
+            # Class-ID datasets store void as 128 on disk, and road as 255.
+            drivable_mask = np.where(drivable_mask == 128, self.LANE_IGNORE,
+                                     drivable_mask == 255).astype(np.uint8)
+        else:
+            _, drivable_mask = cv2.threshold(drivable_mask, 127, 1, cv2.THRESH_BINARY)
         _, lanes_mask = cv2.threshold(lanes_mask, 127, 1, cv2.THRESH_BINARY)
-        
-        # Determine domain validity flag for selective masked loss:
-        # BDD100K frames supervise lanes (1.0), IDD Lite frames skip lane supervision (0.0)
-        is_idd = "idd_lite" in filename.lower()
-        is_bdd = 0.0 if is_idd else 1.0
+        if semantic or is_idd:
+            lanes_mask.fill(self.LANE_IGNORE)
+        lane_weight = 0.0 if is_idd or semantic else 1.0
 
         # IDD frames with teacher pseudo labels: confident lane / not-lane pixels supervise at reduced weight,
         # uncertain pixels are ignored by the loss
-        if self.pseudo_lanes and not is_bdd:
+        if self.pseudo_lanes and is_idd and filename not in self.lane_exclusions:
             pseudo = cv2.imread(os.path.join(self.pseudo_dir, filename), cv2.IMREAD_GRAYSCALE)
+            if pseudo is None:
+                raise ValueError(f"Missing pseudo label for {filename}")
             lanes_mask = np.where(pseudo == 255, 1, np.where(pseudo == 0, 0, self.LANE_IGNORE)).astype(np.uint8)
-            is_bdd = self.pseudo_weight
-        lane_valid_tensor = torch.tensor(is_bdd, dtype=torch.float32)
+            # Keep the original teacher files intact. Void carries no supervision.
+            lanes_mask[drivable_mask == self.LANE_IGNORE] = self.LANE_IGNORE
+            if np.any(lanes_mask != self.LANE_IGNORE):
+                lane_weight = self.pseudo_weight
+        lane_valid_tensor = torch.tensor(lane_weight, dtype=torch.float32)
         
         # Apply transforms safely
         if self.transform:
@@ -169,9 +191,8 @@ class TwinLiteNetDataset(Dataset):
             lanes_tensor = augmented['lanes'].long()
             if self.with_ego:
                 ego_tensor = augmented['ego'].long()
-                if is_idd:
-                    # IDD has no own-lane labels: ignore every pixel, so no lane_valid weight
-                    # (e.g. pseudo-labelled IDD frames at weight 1.0) can make the ego loss grade them
+                if is_idd or semantic:
+                    # Only full BDD examples carry own-lane supervision.
                     ego_tensor = torch.full_like(ego_tensor, self.LANE_IGNORE)
                 return image_tensor, drivable_tensor, lanes_tensor, lane_valid_tensor, ego_tensor
         else:
@@ -188,6 +209,22 @@ class TwinLiteNetDataset(Dataset):
             lanes_tensor = torch.from_numpy(lanes_mask).long()
 
         return image_tensor, drivable_tensor, lanes_tensor, lane_valid_tensor
+
+
+class TwinDriveTrainingDataset(TwinLiteNetDataset):
+    """Pair the usual sample with a road weight without changing evaluation batches."""
+
+    def __init__(self, data_dir, *, semantic_weight=DEFAULT_SEMANTIC_WEIGHT, **kwargs):
+        self.semantic_weight = validate_semantic_weight(semantic_weight)
+        super().__init__(data_dir, is_train=True, **kwargs)
+        if self.semantic_weight == 0:
+            # Filter before subsetting, shuffling and augmentation, including for BatchNorm.
+            self.filenames = [f for f in self.filenames if not f.startswith(SEMANTIC_PREFIX)]
+
+    def __getitem__(self, idx):
+        weight = self.semantic_weight if self.filenames[idx].startswith(SEMANTIC_PREFIX) else 1.0
+        return super().__getitem__(idx), torch.tensor(weight, dtype=torch.float32)
+
 
 def generate_mock_driving_data(target_dir, count=10, image_size=(1280, 720)):
     """
@@ -254,13 +291,13 @@ if __name__ == "__main__":
     print("=" * 60)
     
     # Generate mock training and validation datasets programmatically
-    # generate_mock_driving_data("data/processed/train", count=10)
-    # generate_mock_driving_data("data/processed/val", count=4)
+    # generate_mock_driving_data("data/processed/g3/train", count=10)
+    # generate_mock_driving_data("data/processed/g3/val", count=4)
     
     # Initialize PyTorch dataset pipelines
     print("\nInitializing PyTorch datasets...")
-    train_dataset = TwinLiteNetDataset(data_dir="data/processed/train", image_size=(640, 360), is_train=True)
-    val_dataset = TwinLiteNetDataset(data_dir="data/processed/val", image_size=(640, 360), is_train=False)
+    train_dataset = TwinLiteNetDataset(data_dir="data/processed/g3/train", image_size=(640, 360), is_train=True)
+    val_dataset = TwinLiteNetDataset(data_dir="data/processed/g3/val", image_size=(640, 360), is_train=False)
     
     print(f"Verified Real Training Samples   : {len(train_dataset)}")
     print(f"Verified Real Validation Samples : {len(val_dataset)}")

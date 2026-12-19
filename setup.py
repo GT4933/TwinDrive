@@ -31,17 +31,9 @@ def build_directories():
     
     # Define the directory tree
     folders = [
-        # Formatted/aligned training data
-        "data/processed/train/images",
-        "data/processed/train/masks_drivable",
-        "data/processed/train/masks_lanes",
-        "data/processed/train/masks_ego",
-        
-        "data/processed/val/images",
-        "data/processed/val/masks_drivable",
-        "data/processed/val/masks_lanes",
-        "data/processed/val/masks_ego",
-        
+        # prepare_data.py publishes the split directories only after verification.
+        "data/processed",
+
         # Weights and Model outputs
         "twin/weights",
         "twin/outputs/predictions",

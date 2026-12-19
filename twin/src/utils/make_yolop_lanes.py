@@ -10,7 +10,7 @@ IDD lane pseudo labels from an *external* teacher, ported from GT4933's `g` bran
   4. Sanity rejection: masks that are too dense (> 6000 px) or too fragmented (> 8 pieces) are discarded
 
 Differences from `g`, so labels plug into this branch's training without touching evaluation:
-  - writes data/processed/train/masks_lanes_pseudo_yolop/ (train split only; validation keeps real BDD labels)
+  - writes data/processed/g3/train/masks_lanes_pseudo_yolop/ (train split only; validation keeps real BDD labels)
   - pixel values follow make_pseudo_lanes.py: 255 = lane, 0 = not lane, 128 = ignore. Images whose mask
      is empty or rejected are written as all-ignore, so they give no lane supervision (as `g` gated them
      with lane_valid = 0)
@@ -22,6 +22,12 @@ Run from the repo root:  python twin/src/utils/make_yolop_lanes.py
 """
 import os
 import argparse
+from pathlib import Path
+
+if __package__:
+    from .split_data import ROOT as DATA_ROOT
+else:
+    from split_data import ROOT as DATA_ROOT
 
 import cv2
 import numpy as np
@@ -98,6 +104,8 @@ def shape_filter(raw):
 
 def label_image(img_bgr, drivable, model=None, device=None):
     """Returns (pseudo label in 255/0/128, status) for one IDD image."""
+    # Ignore IDD void (128) when building binary regions for the teacher.
+    drivable = cv2.compare(drivable, 255, cv2.CMP_EQ)
     yolop_region = cv2.erode(drivable, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
     paint_region = cv2.erode(drivable, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 15)))
 
@@ -117,6 +125,8 @@ def label_image(img_bgr, drivable, model=None, device=None):
 
 
 def main(args):
+    if Path(args.split_dir).resolve().name != "train":
+        raise ValueError("Pseudo labels are training-only. Pass the train directory.")
     split = args.split_dir
     img_dir, drv_dir = os.path.join(split, "images"), os.path.join(split, "masks_drivable")
     out_dir = os.path.join(split, args.out_name)
@@ -158,7 +168,7 @@ def main(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="IDD lane pseudo labels from YOLOP + OpenCV paint detection")
-    parser.add_argument("--split-dir", default="data/processed/train")
+    parser.add_argument("--split-dir", default=str(DATA_ROOT / "train"))
     parser.add_argument("--no-yolop", action="store_true", help="OpenCV paint detection only (no download)")
     parser.add_argument("--yolop-dir", default=None,
                         help="Local YOLOP copy (hubconf.py, lib/, weights/End-to-end.pth); default downloads via torch.hub")

@@ -12,8 +12,9 @@ class BinarySegMetric:
         self.cm = torch.zeros(2, 2, dtype=torch.long)
 
     def update(self, pred, target):
-        # pred, target: tensors of 0/1 (any shape, same shape)
+        # Ground truth may also contain void pixels (255).
         idx = target.long().flatten() * 2 + pred.long().flatten()
+        idx = idx[target.flatten() != 255]
         self.cm += torch.bincount(idx, minlength=4).reshape(2, 2).cpu()
 
     def _iou_per_class(self):

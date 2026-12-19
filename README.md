@@ -53,13 +53,13 @@ TwinDrive/
 │       │   └── twindrive_v2.py      TwinDrive v2 (stride 8, skip decoders, HFF, coordinate
 │       │                            attention, ego head) and v2lf (full-res lane head) --arch v2 / v2lf
 │       ├── utils/
-│       │   ├── prepare_data.py      raw BDD100K + IDD-Lite -> data/processed (640x360, 0/255 masks)
-│       │   ├── make_ego_masks.py    BDD "direct" drivable area -> masks_ego (for v2/v2lf)
+│       │   ├── prepare_data.py      raw BDD100K + IDD-Lite -> data/processed/g3 (640x360, 0/255 masks)
+│       │   ├── make_ego_masks.py    compatibility command to rebuild all aligned masks
 │       │   ├── make_yolop_lanes.py  IDD lane pseudo-labels from YOLOP + OpenCV paint detection
 │       │   ├── make_pseudo_lanes.py IDD lane pseudo-labels from one of our own checkpoints (self-training)
 │       │   ├── dataset.py           loading + augmentation
 │       │   ├── metrics.py           dataset-level confusion-matrix metrics
-│       │   ├── check_processed.py / check_idd_labels.py / reprocess_idd.py   sanity checks and helpers
+│       │   ├── split_data.py / check_processed.py   split membership, conversion and validation
 │       ├── train.py                 training (CLI)
 │       ├── evaluate.py              shared evaluator for v1 / v2 / v2lf / base
 │       ├── benchmark.py             params, GMACs/GFLOPs, and synchronised GPU latency & TFLOPS
@@ -104,11 +104,11 @@ You can run the entire workflow end-to-end with a single command:
 # 1. Quick demo run (< 30s): verify environment, benchmark hardware, generate sample HUD frames
 python run_pipeline.py --mode demo
 
-# 2. Evaluation run: benchmark hardware, score validation split across 10,204 images, generate predictions
+# 2. Evaluation run: benchmark hardware, score the local validation split, generate predictions
 python run_pipeline.py --mode eval
 
-# 3. Model training: verify data, extract ego masks, train v2lf model, evaluate and test
-python run_pipeline.py --mode train --arch v2lf --epochs 10
+# 3. Clean g3 baseline with human annotations only
+python run_pipeline.py --mode train --arch v2lf --epochs 10 --no-semantic --no-pseudo-lanes
 
 # 4. Video processing: run trained model over a video clip with temporal smoothing
 python run_pipeline.py --mode demo --video path/to/dashcam.mp4
@@ -126,24 +126,41 @@ Datasets aren't in git. Put them here:
 | `datasets/bdd_seg_gt/{train,val}/*.png` | BDD drivable masks | TwinLiteNet's preprocessed labels |
 | `datasets/bdd_lane_gt/{train,val}/*.png` | BDD lane masks | TwinLiteNet's preprocessed labels |
 | `data/raw/bdd100k_drivable_maps/labels/{train,val}/*_drivable_id.png` | BDD official drivable maps (1 = own lane, 2 = other lanes); used for the ego lane | BDD100K |
+| `data/raw/bdd100k_images_10k/10k/{train,val}/*.jpg` | Local 10K image pool | BDD100K |
+| `data/raw/bdd100k_seg_maps/labels/{train,val}/*_train_id.png` | Optional semantic road supervision. Both splits use the same suffix. | [BDD100K label definitions](https://github.com/bdd100k/bdd100k/blob/master/bdd100k/label/label.py) |
 | `data/raw/idd20k_lite/{leftImg8bit,gtFine}/{train,val}/...` | IDD-Lite images and labels | IDD |
 
-Then build the processed dataset. Run all commands from the repo root.
+### Building and verifying the local splits
+
+Run from the project root. The main splits are `data/processed/g3/{train,val}`. An optional `val_semantic` directory holds a separate road-only benchmark. The legacy `data/processed/{train,val}` directories contain overlapping examples on this machine. Do not use them for evaluation.
 
 ```bash
 python twin/src/utils/prepare_data.py
+python twin/src/utils/check_processed.py --against-raw
 ```
-This writes about 71k train and 10k val image/mask triples to `data/processed/` (about 21 GB). It fails loudly if any label folder is missing.
+
+* With `datasets/100k`, each image uses the road, lane and direct-area masks from its own split. Otherwise, the full multi-task examples come from `10k/train` joined by exact ID to the official 100K drivable-map split. The matching `data/raw/bdd_seg_gt` and `data/raw/bdd_lane_gt` partitions must agree. This assignment takes priority over semantic labels, preserving the 454 existing BDD validation examples found in the 10K training folder.
+* When `bdd100k_seg_maps` exists, the builder requires an exact semantic mask for each 10K train and validation image. Only new training images with no held-out group conflict enter training. The first segment of each BDD stem before the hyphen is a conservative grouping key. Conflicting semantic validation images are excluded. The builder skips dimension mismatches and retains one copy of identical JPEGs in deterministic order. See `g3/semantic_audit.json` for each ID's assignment. The 2,000 test images are never read.
+* Semantic road and drivable area have different definitions. The additional examples supervise only the road head. Semantic train ID 0 becomes road, 1–18 become background, and 255 remains ignored. Processed masks store road as 255, background as 0 and void as 128. The loader converts these to 1, 0 and 255 respectively. Color previews never supply training targets. Missing lane and ego targets are ignored. To score semantic road separately, pass `--data-dir data/processed/g3/val_semantic` to `twin/src/evaluate.py`. This split does not affect checkpoint selection.
+* IDD-Lite pairs `leftImg8bit/<split>/<sequence>/<frame>_image.jpg` with `gtFine/<split>/<sequence>/<frame>_label.png`. Output names retain the sequence. Instance labels are excluded. IDD class 0 is road, classes 1–6 are background and 255 is void. The processed road mask stores these as 255, 0 and 128. The loader maps them to 1, 0 and 255. Void pixels are excluded from road loss, road metrics and any lane supervision. IDD has zero lane and ego placeholders and no lane or ego scoring. The verifier checks IDD void locations against the raw labels and reports counts at 640 × 360.
+* Every conversion builds a new directory with images and all three masks, checks it, then publishes it as `g3`. Any previous g3 directory stays beside it as a hidden backup. The legacy ego and IDD helper commands now rebuild the aligned set together. The manifest lists raw sources and SHA-256 hashes of decoded arrays.
+* Training verifies the manifest, corresponding raw sample IDs, exact file sets, image hashes, sequence separation, shapes, mask values and any requested pseudo-label set before opening a training run. Keep the raw directory layout available. The extra `--against-raw` pass also decodes the originals, repeats conversion, compares every pixel and refreshes `verification.json`. Rerun after changing raw data.
+* The builder and verifier use [the g3 review list](twin/src/utils/semantic_exclude_train.txt) for semantic-only training frames. It contains one exact processed filename per line. The 30 excluded frames keep their group and duplicate reservations. Their raw files remain available, and their status in `g3/semantic_audit.json` is `review_excluded`. Re-running the exploratory audit under `outputs/` cannot change this list.
+* The local training set has 7,914 images (2,976 full BDD, 3,535 semantic BDD, 1,403 IDD). Primary validation has 658 images (454 full BDD, 204 IDD). Semantic validation has 941 images. Of the 8,000 labeled BDD images, 57 have group conflicts, six have incompatible dimensions, one is a duplicate and 30 are excluded after review. This evaluation population differs from the published 10,204-image results above. Avoid resuming or selecting a model using the previous contaminated validation scores.
+
+Optional migration of existing YOLOP masks instead of an ordinary build:
 
 ```bash
-python twin/src/utils/make_ego_masks.py
+python twin/src/utils/prepare_data.py --reuse-yolop-from data/processed/train
 ```
-Needed only for v2 / v2lf.
+
+To preserve the current g3 YOLOP files during a rebuild, run:
 
 ```bash
-python twin/src/utils/check_processed.py
+python twin/src/utils/prepare_data.py --reuse-yolop-from data/processed/g3/train
 ```
-A sanity check. Expect about 70k / 10k BDD and 1,380 / 204 IDD, with most BDD lane masks non-empty.
+
+The image and road mask must match. The only supported encoding change is migration from a binary road mask that stored void as background. A rebuild from the current g3 training folder checks the entire YOLOP file set byte for byte before publication. Importing an older, separate training folder allows missing pairs and fills them with all-ignore masks. A plain build starts without pseudo labels. Small synthetic regression tests run with `python -m unittest discover -s twin/tests`.
 
 ### Optional: IDD lane pseudo-labels (YOLOP teacher)
 IDD has no lane labels. The shipped model was trained with lane pseudo-labels from YOLOP plus OpenCV paint detection, ported from the `g` branch.
@@ -153,7 +170,7 @@ IDD has no lane labels. The shipped model was trained with lane pseudo-labels fr
 ```bash
 python twin/src/utils/make_yolop_lanes.py --yolop-dir path/to/yolop_src
 ```
-This writes `data/processed/train/masks_lanes_pseudo_yolop/`. In our run, 549 of 1,380 IDD images got labels; the rest are ignored in the loss.
+This writes `data/processed/g3/train/masks_lanes_pseudo_yolop/`. Preserve the reviewed files if they already exist. Run `python twin/src/utils/check_processed.py` to check coverage, mask values and effective supervision counts. Revisit the [review decisions](outputs/yolop_audit/lane_review/decisions.csv) if masks are regenerated.
 
 ---
 
@@ -200,9 +217,42 @@ Measures parameters, conv GMACs, conv GFLOPs, total floating-point operations (`
 
 ## 5. Train Manually
 
-The configuration of the shipped model:
+### g3 semantic supervision
+
+Both `twin/src/train.py` and the TwinDrive `train` and `full` modes in `run_pipeline.py` accept these options. The separate `--arch base` model has its own training code.
+
+| Option | Eligible training images | Semantic-only road weight |
+|---|---:|---:|
+| `--no-semantic` or `--semantic-weight 0` | 4,379 | Excluded before subsetting and shuffling |
+| `--semantic-weight 0.25` (default) | 7,914 | 0.25 |
+| `--semantic-weight 1` | 7,914 | 1.0 |
+
+In each batch, the road loss is the weighted sum of per-image masked BCE plus Dice divided by the sum of weights of images with valid road pixels. Full BDD and IDD have weight 1. A semantic-only batch therefore gives the ordinary mean. An all-void batch contributes zero. Semantic-only examples never supervise lane or ego targets. Validation and checkpoint selection stay unchanged. No dataset rebuild is needed to switch modes.
+
+The baseline excludes 3,535 semantic-only images from the loader. At batch size 8, the baseline has 548 updates per full epoch and the weighted run has 990. Account for this difference when budgeting a comparison. For the experiment design, see [the annotation audit](docs/semantic_road_audit.md).
+
+Direct training defaults to `twin/weights_baseline` for zero weight and `twin/weights` otherwise. The pipeline appends `_baseline` to its usual `twin/weights_<arch>_run` directory for zero weight. Give separate manual experiments distinct `--out-dir` paths. The checkpoint records `semantic_weight` in its arguments. Resuming requires the same weight. Older checkpoints without this field are interpreted as 1.0.
+
+### g3 lane supervision
+
+Both entry points default to IDD road supervision only, even when the YOLOP folder exists. Use these independent settings with the same architecture and training recipe. Start each comparison from fresh weights.
+
+| Experiment | Flags | Training images | IDD lane masks |
+|---|---|---:|---:|
+| Clean baseline | `--no-semantic --no-pseudo-lanes` | 4,379 | 0 |
+| Semantic road only | `--semantic-weight 0.25` (default) | 7,914 | 0 |
+| YOLOP only | `--no-semantic --yolop` | 4,379 | 417 |
+| Combined | `--semantic-weight 0.25 --yolop` | 7,914 | 417 |
+
+`--yolop` selects the reviewed folder at relative weight 0.25. Override with `--pseudo-weight W`. Zero disables the teacher. The pipeline generates missing masks only in `full` mode with YOLOP enabled. Direct `--pseudo-lanes` without a directory retains the older self-training teacher and its 0.5 default. The pipeline supports YOLOP only.
+
+The [lane exclusion list](twin/src/utils/yolop_exclude_train.txt) suppresses lane loss on 132 reviewed IDD frames. They and 854 all-ignore frames return an ignored lane tensor and zero lane weight. All 1,403 IDD road targets are preserved. The list applies only to YOLOP. Switching experiments requires no rebuild. The [review](outputs/yolop_audit/lane_review/README.md) explains the criteria.
+
+Default output folders gain a teacher and weight suffix such as `_yolop_0.25` when enabled. Resuming requires the same teacher settings and YOLOP exclusion list. Choose fresh paths for repeated runs.
+
+### Example using reviewed YOLOP masks
 ```bash
-python twin/src/train.py --arch v2lf --epochs 10 --workers 12 --geometric-aug --lane-loss tversky --tversky-alpha 0.9 --tversky-beta 0.1 --lane-overlap-weight 1.0 --lane-focal-gamma 2 --pseudo-lanes --pseudo-dir masks_lanes_pseudo_yolop --pseudo-weight 1.0 --out-dir twin/weights_my_run
+python twin/src/train.py --arch v2lf --epochs 10 --workers 4 --geometric-aug --lane-loss tversky --tversky-alpha 0.9 --tversky-beta 0.1 --lane-overlap-weight 1.0 --lane-focal-gamma 2 --no-semantic --yolop --pseudo-weight 0.25 --out-dir twin/weights_my_run
 ```
 Each run writes `best_model.pth` (best on (BDD drivable mIoU + BDD lane IoU) / 2), `latest_model.pth` (for resuming) and `train_log.csv` to `--out-dir`.
 
@@ -218,7 +268,7 @@ Each run writes `best_model.pth` (best on (BDD drivable mIoU + BDD lane IoU) / 2
 | `--task-weighting fixed \| uncertainty` | how the task losses are combined |
 | `--pseudo-lanes --pseudo-dir <folder> --pseudo-weight w` | supervise IDD lanes with pseudo-labels |
 | `--init-weights ckpt` | fine-tune from a checkpoint |
-| `--resume latest_model.pth` | continue an interrupted run (same `--epochs` and `--arch`) |
+| `--resume latest_model.pth` | continue an interrupted run (same `--epochs`, `--arch` and `--semantic-weight`) |
 | `--max-train-samples N --max-val-samples N` | quick smoke tests |
 
 **Timing:** about 17 minutes per epoch for v2lf on an RTX 5060 Laptop GPU with 12 workers.
