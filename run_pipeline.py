@@ -23,6 +23,7 @@ import os
 import sys
 import time
 import argparse
+import re
 import subprocess
 
 # Prevent thread contention on Windows
@@ -33,6 +34,7 @@ for var in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
 
 from twin.src.utils.split_data import ROOT, YOLOP
 from twin.src.utils.semantic_supervision import add_semantic_arguments
+from twin.src.utils.training_options import add_schedule, validate_schedule
 from twin.src.utils.pseudo_supervision import add_pseudo_arguments, resolve_pseudo_arguments, pseudo_suffix
 
 
@@ -85,17 +87,13 @@ def parse_args(argv=None):
         default="v2lf",
         help="Model architecture: v1, v2, v2lf, or base (original paper) (default: v2lf)"
     )
-    parser.add_argument(
-        "--epochs",
-        type=int,
-        default=10,
-        help="Number of training epochs (default: 10)"
-    )
+    add_schedule(parser, default_epochs=10)
+    parser.add_argument("--run-name", help="Optional unique suffix for a new TwinDrive training directory")
     parser.add_argument(
         "--batch-size",
         type=int,
         default=8,
-        help="Batch size for training (default: 8)"
+        help="Batch size for training and evaluation (default: 8)"
     )
     parser.add_argument(
         "--workers",
@@ -146,6 +144,11 @@ def parse_args(argv=None):
     add_semantic_arguments(parser)
     add_pseudo_arguments(parser, pipeline=True)
     args = parser.parse_args(argv)
+    validate_schedule(parser, args)
+    if args.run_name is not None and not re.fullmatch(r"[a-zA-Z0-9_-]+", args.run_name):
+        parser.error("--run-name accepts letters, digits, underscores and hyphens")
+    if (args.max_updates or args.run_name) and (args.arch == "base" or args.mode not in ("train", "full")):
+        parser.error("Update budgets and named runs require TwinDrive train or full mode")
     resolve_pseudo_arguments(parser, args)
     if args.pseudo_lanes and (args.arch == "base" or args.mode not in ("train", "full")):
         parser.error("YOLOP supervision requires TwinDrive train or full mode")
@@ -213,10 +216,12 @@ def main():
             if args.semantic_weight == 0:
                 out_weights_dir += "_baseline"
             out_weights_dir += pseudo_suffix(args)
+            if args.run_name:
+                out_weights_dir += "_" + args.run_name
             train_cmd = [
                 f"{py} twin/src/train.py",
                 f"--arch {args.arch}",
-                f"--epochs {args.epochs}",
+                f"--seed {args.seed}",
                 f"--batch-size {args.batch_size}",
                 f"--workers {args.workers}",
                 f"--semantic-weight {args.semantic_weight}",
@@ -228,6 +233,10 @@ def main():
                 "--lane-focal-gamma 2",
                 f"--out-dir {out_weights_dir}"
             ]
+            if args.max_updates:
+                train_cmd.append(f"--max-updates {args.max_updates} --val-every-updates {args.val_every_updates}")
+            else:
+                train_cmd.append(f"--epochs {args.epochs}")
             if args.pseudo_lanes:
                 train_cmd.append(f"--yolop --pseudo-weight {args.pseudo_weight}")
 
@@ -241,7 +250,8 @@ def main():
         run_command("5a. Hardware Benchmark & TFLOPS", f"{py} twin/src/benchmark.py")
 
         if args.mode in ("eval", "train", "full") and not args.skip_eval:
-            eval_cmd = f"{py} twin/src/evaluate.py --arch {args.arch} --weights {args.weights} --workers {args.workers}"
+            eval_cmd = (f"{py} twin/src/evaluate.py --arch {args.arch} --weights {args.weights} "
+                        f"--workers {args.workers} --batch-size {args.batch_size}")
             run_command("5b. Full Metric Evaluation", eval_cmd)
 
     # -------------------------------------------------------------

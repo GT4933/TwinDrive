@@ -31,6 +31,10 @@ class BinarySegMetric:
         """Mean of background and foreground IoU (how drivable area is usually reported)."""
         return self._iou_per_class().mean().item()
 
+    def precision(self):
+        tp, fp = self.cm[1, 1].item(), self.cm[0, 1].item()
+        return tp / max(tp + fp, 1)
+
     def recall(self):
         """TP / (TP + FN). Base paper calls this lane 'accuracy' (lineAccuracy)."""
         tp, fn = self.cm[1, 1].item(), self.cm[1, 0].item()

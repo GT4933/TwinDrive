@@ -1,7 +1,7 @@
 import os
 import sys
-import csv
-import time
+import math
+from pathlib import Path
 import argparse
 
 # One math thread per process: each DataLoader worker otherwise starts a full OpenBLAS/OpenMP thread pool
@@ -21,11 +21,15 @@ from tqdm import tqdm
 from src.models.twindrive_v1 import TwinDriveV1
 from src.models.twindrive_v2 import TwinDriveV2, TwinDriveV2LaneFix
 from src.utils.dataset import TwinDriveTrainingDataset, TwinLiteNetDataset
-from src.utils.metrics import BinarySegMetric
+from src.utils.evaluation import evaluate_batches, evaluation_loader, selection_score
 from src.utils.semantic_supervision import add_semantic_arguments
 from src.utils.pseudo_supervision import add_pseudo_arguments, resolve_pseudo_arguments, pseudo_suffix
 from src.utils.split_data import ROOT as DATA_ROOT
 from src.utils.check_processed import verify
+from src.utils.training_stats import LossTotals, TaskLosses, checked_loss
+from src.utils.training_options import add_schedule, validate_schedule
+from src.utils.training_state import (EpochSampler, Progress, RunFiles, capture_rng, check_resume_options,
+                                      provenance, restore_rng, seed_run)
 
 ARCHS = {"v1": TwinDriveV1, "v2": TwinDriveV2, "v2lf": TwinDriveV2LaneFix}
 
@@ -89,7 +93,7 @@ class TwinLiteLoss(nn.Module):
         self.lane_focal_gamma = lane_focal_gamma
 
     def _gated(self, logits, targets, valids, overlap, overlap_weight, focal_gamma=0.0,
-               *, normalize_fractional=False):
+               *, task, losses, normalize_fractional=False, stats=None):
         """
         Per-image BCE (or focal BCE) + overlap loss, averaged over the images whose labels exist (weighted by
         valids). Void pixels and unsupported targets are left out of both terms.
@@ -107,61 +111,73 @@ class TwinLiteLoss(nn.Module):
         weights = (count > 0).float()
         if valids is not None:
             weights = weights * valids
-        total = weights.sum()
+        if stats is not None:
+            stats.add(task, per_image, weights, count)
+        weight_sum = weights.sum()
         if normalize_fractional:
             # Even one semantic-only frame has a valid denominator below one.
-            total = torch.where(total > 0, total, torch.ones_like(total))
+            total = torch.where(weight_sum > 0, weight_sum, torch.ones_like(weight_sum))
         else:
             # Keep the original reduction for lane pseudo-labels and ego masks.
-            total = total.clamp(min=1.0)
-        return (per_image * weights).sum() / total
+            total = weight_sum.clamp(min=1.0)
+        losses.add(task, (per_image * weights).sum() / total, weight_sum)
 
     def forward(self, pred_drivable, pred_lanes, target_drivable, target_lanes, lane_valids=None,
-                pred_ego=None, target_ego=None, *, road_weights=None):
+                pred_ego=None, target_ego=None, *, road_weights=None, stats=None):
         # Heads output (B, 1, H, W) logits; drop the channel dim to match (B, H, W) targets
         drivable_logits = pred_drivable.squeeze(1)
 
         # ---------------------------------------------------
         # Relative road weights apply to the complete per-image BCE + Dice term.
         # ---------------------------------------------------
-        losses = {"drivable": self._gated(drivable_logits, target_drivable, road_weights, self.dice, 1.0,
-                                          normalize_fractional=True)}
+        losses = TaskLosses()
+        self._gated(drivable_logits, target_drivable, road_weights, self.dice, 1.0,
+                    normalize_fractional=True, stats=stats, task="drivable", losses=losses)
 
         # ---------------------------------------------------
         # Lane Line Loss (Domain-Gated via Selective Masking)
         # ---------------------------------------------------
-        losses["lane"] = self._gated(pred_lanes.squeeze(1), target_lanes, lane_valids, self.lane_overlap,
-                                     self.lane_overlap_weight, self.lane_focal_gamma)
+        self._gated(pred_lanes.squeeze(1), target_lanes, lane_valids, self.lane_overlap,
+                    self.lane_overlap_weight, self.lane_focal_gamma, stats=stats, task="lane", losses=losses)
 
         # Ego lane (BDD "direct" area): BDD frames only, since IDD has no own-lane labels
         # (IDD frames may carry a fractional lane weight for pseudo labels, so gate on the domain explicitly)
         if pred_ego is not None:
             bdd_only = (lane_valids > 0.5).float() if lane_valids is not None else None
-            losses["ego"] = self._gated(pred_ego.squeeze(1), target_ego, bdd_only, self.dice, 1.0)
+            self._gated(pred_ego.squeeze(1), target_ego, bdd_only, self.dice, 1.0,
+                        stats=stats, task="ego", losses=losses)
         return losses
 
 class TaskWeighting(nn.Module):
     """
     'fixed': plain sum of task losses (the original recipe).
     'uncertainty': Kendall et al. (2018) learned weighting, total = sum(exp(-s_t) * L_t + s_t), where s_t is a
-    learned log-variance per task; tasks that stay noisy get down-weighted automatically.
+    learned log-variance per task. Both terms apply only to tasks with effective supervision.
     """
     def __init__(self, tasks, mode="fixed"):
         super(TaskWeighting, self).__init__()
         self.mode = mode
         self.tasks = list(tasks)
         if mode == "uncertainty":
-            self.log_vars = nn.Parameter(torch.zeros(len(self.tasks)))
+            # Separate parameters let AdamW skip momentum and decay for absent heads
+            # when zero_grad(set_to_none=True) clears the previous batch's gradients.
+            self.log_vars = nn.ParameterDict({t: nn.Parameter(torch.zeros(())) for t in self.tasks})
 
     def forward(self, losses):
         if self.mode == "fixed":
             return sum(losses[t] for t in self.tasks)
-        return sum(torch.exp(-self.log_vars[i]) * losses[t] + self.log_vars[i] for i, t in enumerate(self.tasks))
+        # Plain mappings of explicitly supplied losses have no coverage metadata.
+        active = getattr(losses, "active", losses.keys())
+        if not active:
+            # Preserve a differentiable zero for a completely masked batch.
+            return sum(losses.values()) * 0.
+        return sum(torch.exp(-self.log_vars[t]) * losses[t] + self.log_vars[t]
+                   for t in self.tasks if t in active)
 
     def weights(self):
         if self.mode == "fixed":
             return {t: 1.0 for t in self.tasks}
-        return {t: float(torch.exp(-self.log_vars[i])) for i, t in enumerate(self.tasks)}
+        return {t: float(torch.exp(-self.log_vars[t].detach())) for t in self.tasks}
 
 def unpack(batch, device):
     """(images, drivable, lanes, lane_valids, ego-or-None) on device; ego exists only for with_ego datasets."""
@@ -169,60 +185,19 @@ def unpack(batch, device):
     ego = batch[4].to(device, non_blocking=True) if len(batch) > 4 else None
     return images, drivable, lanes, valids, ego
 
-def compute_losses(model, criterion, images, drivable, lanes, valids, ego, *, road_weights=None):
+def compute_losses(model, criterion, images, drivable, lanes, valids, ego, *, road_weights=None, stats=None):
     outputs = model(images)
     pred_ego = outputs[2] if len(outputs) > 2 else None
     return outputs, criterion(outputs[0], outputs[1], drivable, lanes, valids, pred_ego, ego,
-                              road_weights=road_weights)
+                              road_weights=road_weights, stats=stats)
 
 # ---------------------------------------------------------
 # 2. Validation Pass (dataset-level metrics, reported per domain)
 # ---------------------------------------------------------
 def validate(model, val_loader, criterion, weighting, device, threshold=0.5):
-    """
-    Returns (mean val loss, metrics dict). Confusion matrices are accumulated over the whole
-    val set and split by domain: lanes (and ego lane) are scored on BDD frames only.
-    """
-    model.eval()
-    val_loss = 0.0
-    da_bdd, da_idd, ll_bdd, ego_bdd = BinarySegMetric(), BinarySegMetric(), BinarySegMetric(), BinarySegMetric()
-
-    with torch.no_grad():
-        for batch in val_loader:
-            images, drivable_masks, lane_masks, lane_valids, ego_masks = unpack(batch, device)
-
-            with torch.amp.autocast(device.type, enabled=device.type == "cuda"):
-                outputs, losses = compute_losses(model, criterion, images, drivable_masks, lane_masks, lane_valids, ego_masks)
-                loss = weighting(losses)
-            val_loss += loss.item()
-
-            d_pred = torch.sigmoid(outputs[0].squeeze(1).float()) > threshold
-            l_pred = torch.sigmoid(outputs[1].squeeze(1).float()) > threshold
-
-            is_bdd = lane_valids > 0.5
-            if is_bdd.any():
-                da_bdd.update(d_pred[is_bdd], drivable_masks[is_bdd])
-                ll_bdd.update(l_pred[is_bdd], lane_masks[is_bdd])
-                if ego_masks is not None:
-                    e_pred = torch.sigmoid(outputs[2].squeeze(1).float()) > threshold
-                    ego_bdd.update(e_pred[is_bdd], ego_masks[is_bdd])
-            if (~is_bdd).any():
-                da_idd.update(d_pred[~is_bdd], drivable_masks[~is_bdd])
-
-    nan = float("nan")
-    metrics = {
-        "bdd_da_miou": da_bdd.miou() if da_bdd.num_pixels() else nan,
-        "bdd_ll_iou": ll_bdd.iou() if ll_bdd.num_pixels() else nan,
-        "bdd_ll_recall": ll_bdd.recall() if ll_bdd.num_pixels() else nan,
-        "idd_da_miou": da_idd.miou() if da_idd.num_pixels() else nan,
-    }
-    if ego_bdd.num_pixels():
-        metrics["bdd_ego_miou"] = ego_bdd.miou()
-    return val_loss / max(len(val_loader), 1), metrics
-
-def selection_score(metrics):
-    """Checkpoint selection on what we report: mean of BDD drivable mIoU and BDD lane IoU."""
-    return (metrics["bdd_da_miou"] + metrics["bdd_ll_iou"]) / 2.0
+    """Use the same FP32 predictions as standalone evaluation, plus masked loss totals."""
+    return evaluate_batches(model, val_loader, device, criterion=criterion, weighting=weighting,
+                            threshold=threshold)
 
 # ---------------------------------------------------------
 # 3. Main Training Engine
@@ -234,184 +209,195 @@ def subset(dataset, max_samples, seed=0):
     g = torch.Generator().manual_seed(seed)
     return Subset(dataset, torch.randperm(len(dataset), generator=g)[:max_samples].tolist())
 
-def check_resume_options(saved_args, args):
-    # Older runs gave all road targets equal weight.
-    options = [("epochs", None), ("arch", "v1"), ("semantic_weight", 1.0), ("pseudo_lanes", False)]
-    if args.pseudo_lanes:
-        options.extend([("pseudo_dir", "masks_lanes_pseudo"), ("pseudo_weight", 0.5)])
-    for key, default in options:
-        saved = saved_args.get(key, default)
-        if saved != getattr(args, key):
-            flag = "--" + key.replace("_", "-")
-            raise ValueError(f"Resume requires {flag} {saved} to match the checkpoint. "
-                             f"Received {flag} {getattr(args, key)}.")
-    if args.yolop_review != saved_args.get("yolop_review"):
-        raise ValueError("YOLOP review differs from the checkpoint. Start a fresh run.")
+def validation_subset(dataset, limit, seed):
+    """Keep BDD coverage for selection and IDD coverage when the limit permits."""
+    if limit is None or limit >= len(dataset):
+        return dataset
+    bdd, idd = [], []
+    for idx, name in enumerate(dataset.filenames):
+        (idd if name.startswith("idd_lite_") else bdd).append(idx)
+    if not bdd:
+        raise ValueError("Checkpoint selection requires BDD validation images")
+    n = max(1, round(limit * len(bdd) / len(dataset)), limit - len(idd))
+    if idd and limit > 1:
+        n = min(n, limit - 1)
+    g = torch.Generator().manual_seed(seed)
+    def choose(pool, size):
+        return [pool[i] for i in torch.randperm(len(pool), generator=g)[:size].tolist()]
+    return Subset(dataset, choose(bdd, n) + choose(idd, limit - n))
+
+
+def make_loaders(args, device, with_ego):
+    dataset = TwinDriveTrainingDataset(
+        DATA_ROOT / "train", with_ego=with_ego, semantic_weight=args.semantic_weight, seed=args.seed,
+        geometric_aug=args.geometric_aug, pseudo_lanes=args.pseudo_lanes,
+        pseudo_weight=args.pseudo_weight, pseudo_dir_name=args.pseudo_dir)
+    selected = subset(dataset, args.max_train_samples, args.seed)
+    if isinstance(selected, Subset):
+        dataset.filenames = [dataset.filenames[i] for i in selected.indices]
+    val = validation_subset(TwinLiteNetDataset(DATA_ROOT / "val", is_train=False, with_ego=with_ego),
+                            args.max_val_samples, args.seed)
+    sampler = EpochSampler(len(dataset), args.seed)
+    # Dedicated loader generators prevent worker creation from consuming model RNG.
+    train_loader = DataLoader(dataset, batch_size=args.batch_size, sampler=sampler,
+                              generator=torch.Generator().manual_seed(args.seed),
+                              num_workers=args.workers, pin_memory=device.type == "cuda",
+                              prefetch_factor=1 if args.workers else None,
+                              persistent_workers=args.workers > 0)
+    val_loader = evaluation_loader(val, device, args.batch_size, min(args.workers, 2), args.seed + 1)
+    return train_loader, val_loader
+
+
+def optimizer_update(loss, optimizer, scaler):
+    """Return False on AMP overflow so skipped steps consume no schedule budget."""
+    scaler.scale(loss).backward()
+    if not scaler.is_enabled():
+        for group in optimizer.param_groups:
+            for param in group["params"]:
+                if param.grad is not None and not torch.isfinite(param.grad).all():
+                    raise FloatingPointError("Non-finite gradient")
+    previous = scaler.get_scale()
+    scaler.step(optimizer)
+    scaler.update()
+    return scaler.get_scale() >= previous
+
+
+def domain_id(name):
+    if name.startswith("idd_lite_"):
+        return LossTotals.domains.index("idd")
+    if name.startswith("bdd_semantic_"):
+        return LossTotals.domains.index("semantic")
+    return LossTotals.domains.index("bdd")
+
+
+def run_loop(args, files, model, criterion, weighting, optimizer, scheduler, scaler,
+             train_loader, val_loader, device):
+    """Validate at the requested cadence. Checkpoint at validation and epoch boundaries."""
+    progress = Progress()
+    stats = LossTotals()
+    size = len(train_loader.dataset)
+    batches = math.ceil(size / args.batch_size)
+    if args.resume:
+        saved = files.resume(args)
+        progress = Progress(**saved["progress"])
+        if saved["done"]:
+            raise ValueError("This run has already completed its budget")
+        model.load_state_dict(saved["model_state_dict"])
+        weighting.load_state_dict(saved["weighting_state_dict"])
+        optimizer.load_state_dict(saved["optimizer_state_dict"])
+        scheduler.load_state_dict(saved["scheduler_state_dict"])
+        scaler.load_state_dict(saved["scaler_state_dict"])
+        stats = LossTotals(saved["train_totals"], device)
+        restore_rng(saved["rng"])
+        if progress.batch == batches:
+            progress.next_epoch()
+            stats = LossTotals()
+        del saved
+
+    while True:
+        train_loader.sampler.reset(progress.epoch, progress.batch * args.batch_size)
+        names = train_loader.dataset.filenames
+        domains = [domain_id(names[i]) for i in train_loader.sampler.order]
+        domain_ids = torch.tensor(domains, device=device)
+        model.train()
+        pbar = tqdm(train_loader, desc=f"Epoch {progress.epoch}", total=batches, initial=progress.batch, leave=False)
+        for batch, road_weights in pbar:
+            context = f"epoch {progress.epoch}, batch {progress.batch + 1}, updates {progress.updates}"
+            lr = optimizer.param_groups[0]["lr"]
+            if not math.isfinite(lr):
+                raise FloatingPointError(f"Non-finite learning rate at {context}")
+            optimizer.zero_grad(set_to_none=True)
+            offset = progress.batch * args.batch_size
+            stats.set_domains(domain_ids[offset:offset + args.batch_size])
+            with torch.amp.autocast(device.type, enabled=device.type == "cuda"):
+                _, losses = compute_losses(model, criterion, *unpack(batch, device),
+                                           road_weights=road_weights.to(device, non_blocking=True), stats=stats)
+                loss = checked_loss(losses, weighting, context)
+            empty = weighting.mode == "uncertainty" and not losses.active
+            try:
+                success = not empty and optimizer_update(loss, optimizer, scaler)
+            except FloatingPointError as exc:
+                raise FloatingPointError(f"{exc} at {context}") from exc
+            end_epoch = progress.batch + 1 == batches
+            evaluate, done = progress.record(success, lr, args, scheduler, end_epoch)
+            if not success:
+                reason = "No supervised targets" if empty else "AMP overflow"
+                tqdm.write(f"{reason}, skipped update at {context} (skipped {progress.skipped})")
+            if not (evaluate or end_epoch):
+                continue
+
+            row = dict(epoch=progress.epoch, batch=progress.batch, epoch_complete=end_epoch,
+                       updates=progress.updates, skipped_updates=progress.skipped,
+                       epoch_updates=progress.epoch_updates, lr=progress.lr, first_lr=progress.first_lr)
+            row.update(stats.report(weighting, "train"))
+            seen = domains[:progress.batch * args.batch_size]
+            row.update({f"seen_{name}": seen.count(i) for i, name in enumerate(LossTotals.domains)})
+            metrics, val_loss = {}, None
+            if evaluate:
+                try:
+                    val_loss, metrics = validate(model, val_loader, criterion, weighting, device)
+                    score = selection_score(metrics)
+                except (FloatingPointError, ValueError) as exc:
+                    raise type(exc)(f"{exc} after epoch {progress.epoch}, batch {progress.batch}, "
+                                    f"update {progress.updates}") from exc
+                row.update(eval_precision="fp32", val_loss=val_loss, score=score, **metrics)
+                if score > progress.best_score:
+                    progress.best_score, progress.best_update = score, progress.updates
+                model.train()
+            state = {
+                "epoch": progress.epoch, "progress": vars(progress).copy(), "done": done,
+                "train_totals": stats.totals, "rng": capture_rng(),
+                "model_state_dict": model.state_dict(), "optimizer_state_dict": optimizer.state_dict(),
+                "scheduler_state_dict": scheduler.state_dict(), "scaler_state_dict": scaler.state_dict(),
+                "weighting_state_dict": weighting.state_dict(), "val_loss": val_loss,
+                "metrics": metrics, "best_score": progress.best_score,
+            }
+            files.save(state, row)
+            summary = " | ".join(f"{key} {value:.5g}" for key, value in row.items()
+                                 if key.endswith("_loss") or key.startswith(("bdd_", "idd_")))
+            tqdm.write(f"Epoch {progress.epoch} batch {progress.batch} | updates {progress.updates} "
+                       f"| skipped {progress.skipped} | LR {progress.lr:.6g} | {summary}")
+            if done:
+                files.require_best(progress.best_update)
+                print(f"Training complete. Best score {progress.best_score:.5f} at update {progress.best_update}")
+                return
+        progress.next_epoch()
+        stats = LossTotals()
 
 
 def train(args):
+    seed_run(args.seed)
     report = verify(pseudo=args.pseudo_dir if args.pseudo_lanes else None)
-    if args.pseudo_lanes:
-        print(f"IDD lane teacher         : {args.pseudo_dir} | weight {args.pseudo_weight} "
-              f"| eligible masks {report['pseudo_train'].get('supervised', 0)}")
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    use_amp = device.type == "cuda"
     with_ego = args.arch in ("v2", "v2lf")
-    print("=" * 65)
-    print("           TWINDRIVE MULTI-TASK TRAINING ENGINE")
-    print("=" * 65)
-    print(f"Target Compute Hardware : {device}")
-    if torch.cuda.is_available():
-        print(f"GPU Name                 : {torch.cuda.get_device_name(0)}")
-    print(f"Architecture             : {args.arch} | lane loss {args.lane_loss} | weighting {args.task_weighting} "
-          f"| geometric aug {args.geometric_aug} | IDD pseudo lanes {args.pseudo_lanes}")
-
-    os.makedirs(args.out_dir, exist_ok=True)
-
-    train_dataset = TwinDriveTrainingDataset(
-        DATA_ROOT / "train", with_ego=with_ego, semantic_weight=args.semantic_weight,
-        geometric_aug=args.geometric_aug, pseudo_lanes=args.pseudo_lanes,
-        pseudo_weight=args.pseudo_weight, pseudo_dir_name=args.pseudo_dir)
-    print(f"Semantic road weight     : {args.semantic_weight} | eligible training images {len(train_dataset)}")
-    train_dataset = subset(train_dataset, args.max_train_samples)
-    val_dataset = subset(TwinLiteNetDataset(data_dir=DATA_ROOT / "val", is_train=False, with_ego=with_ego),
-                         args.max_val_samples)
-    print(f"Dataset Allocation       : {len(train_dataset)} Train | {len(val_dataset)} Val")
-
-    train_loader = DataLoader(train_dataset, batch_size=args.batch_size, shuffle=True,
-                              num_workers=args.workers, pin_memory=True, persistent_workers=args.workers > 0)
-    # Val workers are re-spawned each epoch and kept few: on Windows, persistent train workers plus a second
-    # full set of val workers exhausted memory and hung the run
-    val_workers = min(args.workers, 2)
-    val_loader = DataLoader(val_dataset, batch_size=args.batch_size, shuffle=False,
-                            num_workers=val_workers, pin_memory=True)
-
+    files = RunFiles(args, provenance(report, device))
+    train_loader, val_loader = make_loaders(args, device, with_ego)
+    print(f"{args.arch} on {device} | seed {args.seed} | train {len(train_loader.dataset)} "
+          f"| val {len(val_loader.dataset)} | semantic weight {args.semantic_weight} "
+          f"| pseudo weight {args.pseudo_weight if args.pseudo_lanes else 0} | run {files.root}")
     model = ARCHS[args.arch]().to(device)
-    print(f"Model Parameters         : {sum(p.numel() for p in model.parameters()):,}")
     if args.init_weights:
-        # Fine-tuning: start from trained weights but a fresh optimizer, schedule and log
-        init = torch.load(args.init_weights, map_location=device)
+        init = torch.load(args.init_weights, map_location="cpu", weights_only=True)
         if init.get("args", {}).get("arch", "v1") != args.arch:
             raise ValueError(f"--init-weights '{args.init_weights}' is not a --arch {args.arch} checkpoint")
         model.load_state_dict(init["model_state_dict"])
-        print(f"Initialised weights from : '{args.init_weights}'")
     criterion = TwinLiteLoss(lane_loss=args.lane_loss, tversky_alpha=args.tversky_alpha, tversky_beta=args.tversky_beta,
                              lane_overlap_weight=args.lane_overlap_weight, lane_focal_gamma=args.lane_focal_gamma)
     tasks = ["drivable", "lane"] + (["ego"] if with_ego else [])
     weighting = TaskWeighting(tasks, mode=args.task_weighting).to(device)
     optimizer = optim.AdamW(list(model.parameters()) + list(weighting.parameters()), lr=args.lr, weight_decay=1e-4)
-    # One fixed schedule over the whole run; its state is checkpointed so resuming continues the same curve
-    scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs, eta_min=args.lr * 0.01)
-    scaler = torch.amp.GradScaler(device.type, enabled=use_amp)
+    scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.max_updates or args.epochs,
+                                                    eta_min=args.lr * 0.01)
+    scaler = torch.amp.GradScaler(device.type, enabled=device.type == "cuda")
+    # Let exceptions and Ctrl+C propagate to the wrapper. Only a complete run may start evaluation.
+    run_loop(args, files, model, criterion, weighting, optimizer, scheduler, scaler, train_loader, val_loader, device)
 
-    start_epoch = 1
-    best_score = -1.0
-    latest_path = os.path.join(args.out_dir, "latest_model.pth")
-    best_path = os.path.join(args.out_dir, "best_model.pth")
-    log_path = os.path.join(args.out_dir, "train_log.csv")
-
-    if args.resume:
-        if not os.path.exists(args.resume):
-            raise FileNotFoundError(f"Resume checkpoint '{args.resume}' not found")
-        print(f"Resuming from            : '{args.resume}'")
-        checkpoint = torch.load(args.resume, map_location=device)
-        check_resume_options(checkpoint["args"], args)
-        model.load_state_dict(checkpoint['model_state_dict'])
-        optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
-        scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
-        scaler.load_state_dict(checkpoint['scaler_state_dict'])
-        if 'weighting_state_dict' in checkpoint:
-            weighting.load_state_dict(checkpoint['weighting_state_dict'])
-        start_epoch = checkpoint['epoch'] + 1
-        best_score = checkpoint.get('best_score', -1.0)
-    elif os.path.exists(log_path):
-        os.remove(log_path)
-
-    print("-" * 65)
-    print(f"Training epochs {start_epoch}..{args.epochs} | Batch Size: {args.batch_size} | LR: {args.lr}")
-    print("-" * 65)
-
-    try:
-        for epoch in range(start_epoch, args.epochs + 1):
-            model.train()
-            running_loss = 0.0
-            start_time = time.time()
-
-            pbar = tqdm(train_loader, desc=f"Epoch {epoch:02d}/{args.epochs:02d}", leave=False)
-
-            for batch, road_weights in pbar:
-                images, drivable_masks, lane_masks, lane_valids, ego_masks = unpack(batch, device)
-                road_weights = road_weights.to(device, non_blocking=True)
-
-                optimizer.zero_grad()
-
-                # Cast forward pass to mixed precision
-                with torch.amp.autocast(device.type, enabled=use_amp):
-                    _, losses = compute_losses(model, criterion, images, drivable_masks, lane_masks,
-                                               lane_valids, ego_masks, road_weights=road_weights)
-                    loss = weighting(losses)
-
-                # Scaled backward pass
-                scaler.scale(loss).backward()
-                scaler.step(optimizer)
-                scaler.update()
-
-                running_loss += loss.item()
-                pbar.set_postfix({"batch_loss": f"{loss.item():.4f}"})
-
-            scheduler.step()
-
-            epoch_train_loss = running_loss / len(train_loader)
-            val_loss, m = validate(model, val_loader, criterion, weighting, device)
-            score = selection_score(m)
-            elapsed = time.time() - start_time
-
-            ego_str = f" | BDD Ego mIoU: {m['bdd_ego_miou']:.4f}" if "bdd_ego_miou" in m else ""
-            print(f"Epoch [{epoch:02d}/{args.epochs:02d}] ({elapsed:.1f}s) | "
-                  f"Train Loss: {epoch_train_loss:.4f} | Val Loss: {val_loss:.4f} | "
-                  f"BDD DA mIoU: {m['bdd_da_miou']:.4f} | BDD Lane IoU: {m['bdd_ll_iou']:.4f} | "
-                  f"BDD Lane Recall: {m['bdd_ll_recall']:.4f} | IDD DA mIoU: {m['idd_da_miou']:.4f}{ego_str}")
-            if args.task_weighting == "uncertainty":
-                print("  task weights: " + ", ".join(f"{t} {w:.3f}" for t, w in weighting.weights().items()))
-
-            with open(log_path, "a", newline="") as f:
-                writer = csv.writer(f)
-                if f.tell() == 0:
-                    writer.writerow(["epoch", "lr", "train_loss", "val_loss", *m.keys()])
-                writer.writerow([epoch, scheduler.get_last_lr()[0], epoch_train_loss, val_loss, *m.values()])
-
-            is_best = score > best_score
-            if is_best:
-                best_score = score
-            checkpoint = {
-                'epoch': epoch,
-                'model_state_dict': model.state_dict(),
-                'optimizer_state_dict': optimizer.state_dict(),
-                'scheduler_state_dict': scheduler.state_dict(),
-                'scaler_state_dict': scaler.state_dict(),
-                'weighting_state_dict': weighting.state_dict(),
-                'val_loss': val_loss,
-                'metrics': m,
-                'best_score': best_score,
-                'args': vars(args),
-            }
-            torch.save(checkpoint, latest_path)
-            if is_best:
-                torch.save(checkpoint, best_path)
-                print(f"  --> Saved new best checkpoint: '{best_path}' (score {score:.4f})")
-
-    except KeyboardInterrupt:
-        print("\n[!] Training manually interrupted. Last completed epoch is in latest_model.pth.")
-
-    print("=" * 65)
-    print(f"Training Complete! Best score {best_score:.4f} -> '{best_path}'")
-    print("=" * 65)
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description="Train TwinDrive (dual-head drivable + lane segmentation)")
     parser.add_argument("--arch", choices=sorted(ARCHS), default="v1",
                         help="v1 = original TwinDrive; v2 = skip decoders, stride 8, HFF, coordinate attention, ego head")
-    parser.add_argument("--epochs", type=int, default=30, help="Total epochs for the run (cosine schedule length)")
+    add_schedule(parser, default_epochs=30)
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--lr", type=float, default=5e-4, help="Peak LR (matches the base paper's 5e-4)")
     parser.add_argument("--workers", type=int, default=4)
@@ -432,7 +418,22 @@ def parse_args(argv=None):
     parser.add_argument("--max-train-samples", type=int, default=None, help="Random subset size, for smoke tests")
     parser.add_argument("--max-val-samples", type=int, default=None, help="Random subset size, for smoke tests")
     args = parser.parse_args(argv)
+    validate_schedule(parser, args)
     resolve_pseudo_arguments(parser, args)
+    if args.resume and args.init_weights:
+        parser.error("Choose either --resume or --init-weights")
+    if not math.isfinite(args.lr) or args.lr <= 0:
+        parser.error("--lr must be finite and positive")
+    for key in ("tversky_alpha", "tversky_beta", "lane_overlap_weight", "lane_focal_gamma"):
+        value = getattr(args, key)
+        if not math.isfinite(value) or value < 0:
+            parser.error(f"--{key.replace('_', '-')} must be finite and nonnegative")
+    if args.lane_loss == "tversky" and args.tversky_alpha == args.tversky_beta == 0:
+        parser.error("At least one Tversky coefficient must be positive")
+    if any(n is not None and n < 1 for n in (args.max_train_samples, args.max_val_samples)):
+        parser.error("Sample limits must be positive")
+    if args.resume and args.out_dir is None:
+        args.out_dir = str(Path(args.resume).parent)
     if args.out_dir is None:
         args.out_dir = "twin/weights_baseline" if args.semantic_weight == 0 else "twin/weights"
         args.out_dir += pseudo_suffix(args)

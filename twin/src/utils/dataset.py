@@ -1,5 +1,5 @@
 import os
-import random
+import hashlib
 import numpy as np
 import cv2
 import torch
@@ -27,11 +27,6 @@ except ImportError:
 
 # Parallelism comes from DataLoader workers; OpenCV's own thread pool per worker only adds memory and contention
 cv2.setNumThreads(0)
-
-# Set random seeds for reproducibility
-random.seed(42)
-np.random.seed(42)
-torch.manual_seed(42)
 
 class TwinLiteNetDataset(Dataset):
     """
@@ -78,7 +73,8 @@ class TwinLiteNetDataset(Dataset):
             pseudo_dir_name = YOLOP
         self.pseudo_weight = resolve_pseudo_weight(pseudo_weight, pseudo_dir_name)
         self.pseudo_lanes = pseudo_lanes and self.pseudo_weight > 0
-        self.lane_exclusions = yolop_exclusions() if self.pseudo_lanes and pseudo_dir_name == YOLOP else frozenset()
+        self.yolop_lanes = self.pseudo_lanes and pseudo_dir_name == YOLOP
+        self.lane_exclusions = yolop_exclusions() if self.yolop_lanes else frozenset()
         self.pseudo_dir = os.path.join(data_dir, pseudo_dir_name)
         if self.pseudo_lanes and not os.path.isdir(self.pseudo_dir):
             raise FileNotFoundError(f"'{self.pseudo_dir}' not found; run make_pseudo_lanes.py or make_yolop_lanes.py first")
@@ -177,9 +173,9 @@ class TwinLiteNetDataset(Dataset):
             lanes_mask[drivable_mask == self.LANE_IGNORE] = self.LANE_IGNORE
             if np.any(lanes_mask != self.LANE_IGNORE):
                 lane_weight = self.pseudo_weight
-        lane_valid_tensor = torch.tensor(lane_weight, dtype=torch.float32)
-        
+
         # Apply transforms safely
+        ego_tensor = None
         if self.transform:
             masks = {'drivable': drivable_mask, 'lanes': lanes_mask}
             if self.with_ego:
@@ -194,7 +190,6 @@ class TwinLiteNetDataset(Dataset):
                 if is_idd or semantic:
                     # Only full BDD examples carry own-lane supervision.
                     ego_tensor = torch.full_like(ego_tensor, self.LANE_IGNORE)
-                return image_tensor, drivable_tensor, lanes_tensor, lane_valid_tensor, ego_tensor
         else:
             # Basic fallback if Albumentations is not installed
             # Resize manually
@@ -208,13 +203,22 @@ class TwinLiteNetDataset(Dataset):
             drivable_tensor = torch.from_numpy(drivable_mask).long()
             lanes_tensor = torch.from_numpy(lanes_mask).long()
 
-        return image_tensor, drivable_tensor, lanes_tensor, lane_valid_tensor
+        # YOLOP background is unreliable once the last visible lane leaves the crop.
+        # Ignore only this view. Human-labelled BDD negatives remain valid.
+        if self.yolop_lanes and is_idd and lane_weight > 0 and not (lanes_tensor == 1).any():
+            lanes_tensor = torch.full_like(lanes_tensor, self.LANE_IGNORE)
+            lane_weight = 0.0
+
+        lane_valid_tensor = torch.tensor(lane_weight, dtype=torch.float32)
+        sample = (image_tensor, drivable_tensor, lanes_tensor, lane_valid_tensor)
+        return (*sample, ego_tensor) if ego_tensor is not None else sample
 
 
 class TwinDriveTrainingDataset(TwinLiteNetDataset):
     """Pair the usual sample with a road weight without changing evaluation batches."""
 
-    def __init__(self, data_dir, *, semantic_weight=DEFAULT_SEMANTIC_WEIGHT, **kwargs):
+    def __init__(self, data_dir, *, semantic_weight=DEFAULT_SEMANTIC_WEIGHT, seed=42, **kwargs):
+        self.seed = seed
         self.semantic_weight = validate_semantic_weight(semantic_weight)
         super().__init__(data_dir, is_train=True, **kwargs)
         if self.semantic_weight == 0:
@@ -222,6 +226,16 @@ class TwinDriveTrainingDataset(TwinLiteNetDataset):
             self.filenames = [f for f in self.filenames if not f.startswith(SEMANTIC_PREFIX)]
 
     def __getitem__(self, idx):
+        # Workers receive the epoch with the index, even with persistent workers
+        # and prefetch. Never depend on how many items a given worker consumed.
+        epoch, idx = idx if isinstance(idx, tuple) else (0, idx)
+        if hasattr(self.transform, "set_random_seed"):
+            key = f"{self.seed}/{epoch}/{idx}/{self.filenames[idx]}".encode()
+            seed = int.from_bytes(hashlib.blake2b(key, digest_size=8).digest(), "little")
+            # Compose.set_random_seed propagates the same seed to every child.
+            # Give independent transforms separate streams to avoid correlated gates.
+            for i, transform in enumerate(getattr(self.transform, "transforms", [self.transform])):
+                transform.set_random_seed(seed + i)
         weight = self.semantic_weight if self.filenames[idx].startswith(SEMANTIC_PREFIX) else 1.0
         return super().__getitem__(idx), torch.tensor(weight, dtype=torch.float32)
 

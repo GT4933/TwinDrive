@@ -38,7 +38,8 @@ def verify(root=ROOT, *, samples=None, audit=None, against_raw=False, pseudo=Non
     excluded = reviewed_exclusions()
     if any(s.split == "train" and s.name in excluded for s in samples):
         raise ValueError("Reviewed semantic exclusion found in training")
-    rows = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+    manifest = (root / "manifest.json").read_bytes()
+    rows = json.loads(manifest)
     records = {r["name"]: r for r in rows}
     if len(rows) != len(samples) or set(records) != {s.name for s in samples}:
         raise ValueError("Manifest and raw sample IDs differ. Rebuild with prepare_data.py.")
@@ -87,11 +88,13 @@ def verify(root=ROOT, *, samples=None, audit=None, against_raw=False, pseudo=Non
             void_pixels = int(np.count_nonzero(arrays[1] == 128))
         if s.domain != "bdd" and (arrays[2].any() or arrays[3].any()):
             raise ValueError(f"Nonzero lane/ego placeholder: {s.name}")
-        status = None
+        status = pseudo_digest = None
         if pseudo and s.domain == "idd" and s.split == "train":
             path = root / "train" / pseudo / s.name
-            mask = read(path)
-            if mask.shape != SIZE[::-1] or mask.dtype != np.uint8 or np.any(
+            data = path.read_bytes()
+            pseudo_digest = hashlib.sha256(data).hexdigest()
+            mask = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_UNCHANGED) if data else None
+            if mask is None or mask.shape != SIZE[::-1] or mask.dtype != np.uint8 or np.any(
                     (mask != 0) & (mask != 128) & (mask != 255)):
                 raise ValueError(f"Invalid pseudo mask: {path}")
             if s.name in lane_exclusions:
@@ -100,13 +103,15 @@ def verify(root=ROOT, *, samples=None, audit=None, against_raw=False, pseudo=Non
                 status = "supervised"
             else:
                 status = "ignored"
-        return hashes[0], status, bool(arrays[2].any()), void_pixels
+        return hashes[0], status, bool(arrays[2].any()), void_pixels, pseudo_digest
 
     seen, labels, lanes = {}, Counter(), Counter()
+    pseudo_hashes = []
     void_frames, void_totals = Counter(), Counter()
     with ThreadPoolExecutor(max_workers=6) as pool:
         results = pool.map(check, samples)
-        for s, (digest, status, has_lines, void_pixels) in tqdm(zip(samples, results), total=len(samples), mininterval=15):
+        for s, result in tqdm(zip(samples, results), total=len(samples), mininterval=15):
+            digest, status, has_lines, void_pixels, pseudo_digest = result
             void_frames[s.split] += void_pixels > 0
             void_totals[s.split] += void_pixels
             if digest in seen:
@@ -114,6 +119,7 @@ def verify(root=ROOT, *, samples=None, audit=None, against_raw=False, pseudo=Non
             seen[digest] = s.name
             if status:
                 labels[status] += 1
+                pseudo_hashes.append((s.name, pseudo_digest))
             lanes[s.split] += has_lines
     if not all(lanes[split] for split in SPLITS):
         raise ValueError("No positive BDD lane annotations in a split")
@@ -126,7 +132,9 @@ def verify(root=ROOT, *, samples=None, audit=None, against_raw=False, pseudo=Non
               for split in splits}
     for split in SPLITS:
         report[split].update(idd_frames_with_void=void_frames[split], idd_void_pixels=void_totals[split])
-    report.update(unique_images=len(seen), duplicate_pixels=len(samples) - len(seen),
+    report.update(manifest_sha256=hashlib.sha256(manifest).hexdigest(),
+                  pseudo_sha256=hashlib.sha256(json.dumps(sorted(pseudo_hashes)).encode()).hexdigest() if pseudo else None,
+                  unique_images=len(seen), duplicate_pixels=len(samples) - len(seen),
                   semantic_review_excluded=sum(v == REVIEW_EXCLUDED for v in recorded.values()),
                   shared_ids=len(ids["train"] & set().union(*(ids[k] for k in held_out))),
                   shared_groups=len(groups["train"] & set().union(*(groups[k] for k in held_out))),

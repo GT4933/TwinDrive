@@ -15,7 +15,22 @@ A post-processing step fits the lane boundaries and estimates the car's lateral 
 
 ## Results
 
-Scored by `twin/src/evaluate.py` on 10,204 validation images (10,000 BDD100K + 204 IDD-Lite). Confusion matrices are summed over the whole set, and lanes are scored on BDD only. Single runs.
+### g3 results · seed 42
+
+**Selected checkpoint · [Experiment A](twin/weights_v2lf_run_baseline_A_seed42/best_model.pth).** The [four-run comparison](docs/g3_experiment_comparison.md) retains the [human-label baseline](docs/g3_experiment_A_results.md) under the [predefined acceptance criteria](docs/g3_experiment_protocol.md). [C](docs/g3_experiment_C_results.md) earned the highest score, but its BDD lane IoU fell 0.1407 percentage points against A. C required an improvement. Both [B](docs/g3_experiment_B_results.md) and [D](docs/g3_experiment_D_results.md) lost BDD road mIoU and lane IoU.
+
+All four runs peaked in selection score at update 5,480. Independent FP32 evaluation reproduced all 15 metrics for each run on the same 658 images. Values below are percentages.
+
+| Run | BDD road mIoU | BDD lane IoU | IDD road mIoU | BDD ego mIoU | Selection score |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| A · Human labels | 84.5926 | 14.2541 | 90.0554 | 81.6473 | 49.4233 |
+| B · Semantic roads | 82.6977 | 13.4300 | 89.2563 | 80.8481 | 48.0638 |
+| C · Reviewed YOLOP lanes | 84.8473 | 14.1134 | 90.3193 | 82.0102 | 49.4804 |
+| D · Semantic roads and YOLOP lanes | 82.1712 | 13.4156 | 89.2324 | 80.4682 | 47.7934 |
+
+### Historical results
+
+These historical single-run results used the earlier 10,204-image validation set (10,000 BDD100K + 204 IDD-Lite). The [g3 experiment protocol](docs/g3_experiment_protocol.md) establishes a fresh baseline on the corrected 658-image primary split. Keep the two comparisons separate.
 
 | Model | Epochs | BDD drivable mIoU | BDD lane IoU | IDD drivable mIoU | Ego-lane mIoU | Params | Conv GMACs |
 |---|---|---|---|---|---|---|---|
@@ -107,8 +122,8 @@ python run_pipeline.py --mode demo
 # 2. Evaluation run: benchmark hardware, score the local validation split, generate predictions
 python run_pipeline.py --mode eval
 
-# 3. Clean g3 baseline with human annotations only
-python run_pipeline.py --mode train --arch v2lf --epochs 10 --no-semantic --no-pseudo-lanes
+# 3. Start the g3 human-only baseline (Experiment A)
+python run_pipeline.py --mode train --arch v2lf --no-semantic --no-pseudo-lanes --batch-size 8 --workers 0 --seed 42 --max-updates 5480 --val-every-updates 548 --run-name A_seed42 --output-dir twin/outputs/g3_A_seed42
 
 # 4. Video processing: run trained model over a video clip with temporal smoothing
 python run_pipeline.py --mode demo --video path/to/dashcam.mp4
@@ -203,9 +218,22 @@ The architecture is read from the checkpoint automatically.
 
 ### Score a checkpoint
 ```bash
-python twin/src/evaluate.py --arch v2lf --weights twin/weights_v2lf_yolop_10ep/best_model.pth
+python twin/src/evaluate.py --arch v2lf --weights twin/weights_v2lf_yolop_10ep/best_model.pth --batch-size 8 --workers 0
 ```
 `--arch` takes `v1` (or `twin`), `v2`, `v2lf` or `base`.
+
+TwinDrive validation and standalone evaluation use the same 640 × 360 RGB resize, ImageNet normalization, FP32 forward pass and strict probability threshold of 0.5. CUDA training retains AMP. Use the same batch size for checkpoint comparisons. The pipeline forwards it to the evaluator. The base-paper model keeps its own input scaling and two-class argmax.
+
+The evaluator returns a metric dictionary and prints the results. The trainer records the same metrics in checkpoint metadata and `train_log.csv` at validation, with `eval_precision=fp32` in the CSV. Each metric uses confusion counts over all labelled pixels in its domain. Void pixels are excluded.
+
+| Target | Metric keys |
+| --- | --- |
+| BDD drivable | `bdd_da_{miou,iou,precision,recall,pixel_accuracy}` |
+| IDD drivable | `idd_da_{miou,iou,precision,recall,pixel_accuracy}` |
+| BDD lane markings | `bdd_ll_{iou,precision,recall}` |
+| BDD ego lane (v2 and v2lf) | `bdd_ego_{miou,iou}` |
+
+IoU, precision and recall refer to the foreground. mIoU averages background and foreground IoU. The checkpoint score remains the mean of BDD drivable mIoU and BDD lane IoU. To score the semantic holdout separately, append `--data-dir data/processed/g3/val_semantic`. This reports semantic road metrics only and cannot select a checkpoint.
 
 ### Size, GFLOPs, and speed of every architecture
 ```bash
@@ -229,9 +257,9 @@ Both `twin/src/train.py` and the TwinDrive `train` and `full` modes in `run_pipe
 
 In each batch, the road loss is the weighted sum of per-image masked BCE plus Dice divided by the sum of weights of images with valid road pixels. Full BDD and IDD have weight 1. A semantic-only batch therefore gives the ordinary mean. An all-void batch contributes zero. Semantic-only examples never supervise lane or ego targets. Validation and checkpoint selection stay unchanged. No dataset rebuild is needed to switch modes.
 
-The baseline excludes 3,535 semantic-only images from the loader. At batch size 8, the baseline has 548 updates per full epoch and the weighted run has 990. Account for this difference when budgeting a comparison. For the experiment design, see [the annotation audit](docs/semantic_road_audit.md).
+The baseline excludes 3,535 semantic-only images from the loader. At batch size 8, the baseline has 548 batches per full epoch and the weighted run has 990. For the experiment design, see [the annotation audit](docs/semantic_road_audit.md).
 
-Direct training defaults to `twin/weights_baseline` for zero weight and `twin/weights` otherwise. The pipeline appends `_baseline` to its usual `twin/weights_<arch>_run` directory for zero weight. Give separate manual experiments distinct `--out-dir` paths. The checkpoint records `semantic_weight` in its arguments. Resuming requires the same weight. Older checkpoints without this field are interpreted as 1.0.
+Direct training defaults to `twin/weights_baseline` for zero weight and `twin/weights` otherwise. The pipeline appends `_baseline` to its usual `twin/weights_<arch>_run` directory for zero weight. Choose a fresh `--out-dir` for manual runs or a unique `--run-name` suffix in the pipeline. Fresh runs refuse nonempty output directories.
 
 ### g3 lane supervision
 
@@ -239,16 +267,46 @@ Both entry points default to IDD road supervision only, even when the YOLOP fold
 
 | Experiment | Flags | Training images | IDD lane masks |
 |---|---|---:|---:|
-| Clean baseline | `--no-semantic --no-pseudo-lanes` | 4,379 | 0 |
-| Semantic road only | `--semantic-weight 0.25` (default) | 7,914 | 0 |
-| YOLOP only | `--no-semantic --yolop` | 4,379 | 417 |
-| Combined | `--semantic-weight 0.25 --yolop` | 7,914 | 417 |
+| A · Clean baseline | `--no-semantic --no-pseudo-lanes` | 4,379 | 0 |
+| B · Semantic road only | `--semantic-weight 0.25 --no-pseudo-lanes` | 7,914 | 0 |
+| C · YOLOP only | `--no-semantic --yolop --pseudo-weight 0.25` | 4,379 | 417 |
+| D · Combined | `--semantic-weight 0.25 --yolop --pseudo-weight 0.25` | 7,914 | 417 |
 
 `--yolop` selects the reviewed folder at relative weight 0.25. Override with `--pseudo-weight W`. Zero disables the teacher. The pipeline generates missing masks only in `full` mode with YOLOP enabled. Direct `--pseudo-lanes` without a directory retains the older self-training teacher and its 0.5 default. The pipeline supports YOLOP only.
 
 The [lane exclusion list](twin/src/utils/yolop_exclude_train.txt) suppresses lane loss on 132 reviewed IDD frames. They and 854 all-ignore frames return an ignored lane tensor and zero lane weight. All 1,403 IDD road targets are preserved. The list applies only to YOLOP. Switching experiments requires no rebuild. The [review](outputs/yolop_audit/lane_review/README.md) explains the criteria.
 
+The 417 reviewed masks are eligible before augmentation. If a transformed YOLOP mask has no visible lane pixels, the loader sets its lane weight to zero and marks every lane pixel as ignored for that view. The road target stays active. A later view of the same image can still contribute lane supervision. Human-labelled BDD negatives and self-training masks keep their existing behavior. This check runs in memory and leaves the stored masks unchanged.
+
 Default output folders gain a teacher and weight suffix such as `_yolop_0.25` when enabled. Resuming requires the same teacher settings and YOLOP exclusion list. Choose fresh paths for repeated runs.
+
+### Comparing the four g3 experiments
+
+Use the [g3 acceptance criteria and experiment protocol](docs/g3_experiment_protocol.md) for the preflight checks, four launch commands, output directories, resume instructions and decision table. Start A–D from fresh v2lf weights using fixed task weighting and zero loader workers on the tested laptop.
+
+Select the earliest maximum of `(bdd_da_miou + bdd_ll_iou) / 2` in each run. A candidate must beat A's score. Relative to A, allow at most 0.50 percentage points of loss each on BDD road mIoU and lane IoU, and 1.00 point each on IDD road mIoU, BDD ego mIoU, BDD road precision, lane precision and lane recall. B must improve BDD road mIoU, C must improve BDD lane IoU, and D must preserve or improve both. Choose the highest-scoring passing candidate or retain A if none pass. These criteria govern the comparison after training. The trainer's checkpoint selection remains unchanged.
+
+For a controlled comparison, use the same v2lf recipe, initial seed, batch size and number of successful optimizer updates in every row above. The reference settings are `--batch-size 8 --seed 42 --max-updates 5480 --val-every-updates 548`. The budget matches ten baseline epochs without AMP skips. The semantic runs finish partway through epoch six in that case. Each run gets ten validation opportunities. The cosine schedule advances only on successful updates. Validation also runs at the final update if the budget ends between intervals.
+
+Omitting `--max-updates` retains epoch-based scheduling and validation. The pipeline defaults to 10 epochs and the direct trainer to 30. For example, the following **starts training** when run from `project/`.
+
+```powershell
+python run_pipeline.py --mode train --arch v2lf --no-semantic --no-pseudo-lanes --batch-size 8 --workers 0 --seed 42 --max-updates 5480 --val-every-updates 548 --run-name A_seed42 --output-dir twin/outputs/g3_A_seed42
+```
+
+The sampler uses a reproducible permutation for every epoch. Augmentations depend on the seed, epoch, sample index and filename so worker prefetch cannot move the saved position. Hardware and numerical kernels can still affect results.
+
+**Reading the log.** Each `train_log.csv` row covers the epoch through the recorded batch. Use the last row per epoch for exposure totals, including any partial final epoch. `updates` and `skipped_updates` are cumulative across epochs. `first_lr` and `lr` give the first and most recent successful rates in that epoch. The training statistics include all consumed batches, including AMP skips. Validation columns stay empty at epoch boundaries between scheduled validations.
+
+Each head reports weighted mean loss, eligible images, valid pixels and weight sum over the reporting period, both overall and by domain. For example, `train_idd_lane_weight` counts the IDD lane weight after masking. A zero denominator gives zero reported loss. Training still uses the original minibatch objective. The fixed-weight validation total sums the global head means. Selection uses the mean of BDD road mIoU and BDD lane IoU. Lane precision, recall, IDD road and BDD ego metrics are also logged. The semantic holdout stays separate.
+
+**Resuming.** The trainer writes `run.json` at startup and atomically replaces `latest_model.pth` at validation and epoch boundaries. An interruption propagates to the pipeline. Work after the last saved boundary is replayed. Before the first checkpoint, use a fresh run directory. To resume, invoke `twin/src/train.py` with the original training options and `--resume <original-directory>/latest_model.pth`. The directory is inferred. For pipeline runs, use the trainer arguments printed by the pipeline. Omit `--init-weights` when resuming. The run ID, recipe, runtime versions, dataset manifest and enabled pseudo-mask and review hashes must match. Use older checkpoints for evaluation or as explicit initial weights in a new run.
+
+### Task weighting
+
+The default `--task-weighting fixed` still sums the original masked head losses. Keep this setting for the A–D comparison. The optional `--task-weighting uncertainty` mode in `twin/src/train.py` learns one log variance per head. A head contributes both its scaled loss and its log-variance term only when its effective label weight is positive after masking. Fractional supervision counts. A perfectly predicted, labelled task still participates.
+
+With learned weighting, an absent head's log variance and AdamW state stay unchanged. A batch with no supervised targets skips the optimizer step and counts as a skipped update. Training and validation summaries use the coverage of the entire reporting period. Older uncertainty checkpoints with one shared log-variance vector can supply model weights via `--init-weights`. Exact resume requires the new per-task optimizer state. Fixed-weight checkpoints keep their existing format.
 
 ### Example using reviewed YOLOP masks
 ```bash
@@ -259,7 +317,9 @@ Each run writes `best_model.pth` (best on (BDD drivable mIoU + BDD lane IoU) / 2
 | Option | Meaning |
 |---|---|
 | `--arch v1 \| v2 \| v2lf` | model (v2lf = v2 with a full-resolution lane head; recommended) |
-| `--epochs N` | length of the cosine LR schedule |
+| `--epochs N` | cosine schedule in epochs, mutually exclusive with `--max-updates` |
+| `--max-updates N`, `--val-every-updates K` | successful update budget and validation interval (default 548 in update mode) |
+| `--seed N` | model, loader and augmentation seed (default 42) |
 | `--batch-size 8`, `--lr 5e-4` | defaults |
 | `--workers N` | data-loading processes (12 was fastest on an 8-core CPU; use 2–4 on lower-memory Windows setups) |
 | `--geometric-aug` | random scale / shift / rotate |
@@ -268,7 +328,7 @@ Each run writes `best_model.pth` (best on (BDD drivable mIoU + BDD lane IoU) / 2
 | `--task-weighting fixed \| uncertainty` | how the task losses are combined |
 | `--pseudo-lanes --pseudo-dir <folder> --pseudo-weight w` | supervise IDD lanes with pseudo-labels |
 | `--init-weights ckpt` | fine-tune from a checkpoint |
-| `--resume latest_model.pth` | continue an interrupted run (same `--epochs`, `--arch` and `--semantic-weight`) |
+| `--resume path/to/latest_model.pth` | continue an interrupted g3 run with the same recipe |
 | `--max-train-samples N --max-val-samples N` | quick smoke tests |
 
 **Timing:** about 17 minutes per epoch for v2lf on an RTX 5060 Laptop GPU with 12 workers.
