@@ -2,11 +2,14 @@ import os
 import sys
 import time
 import argparse
-import random
+from collections import Counter
+import math
+from pathlib import Path
+from dataclasses import dataclass
+from typing import Optional
 import cv2
 import numpy as np
 import torch
-import torch.nn.functional as F
 
 # Add project root and base_paper paths for module resolution
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -14,22 +17,30 @@ for p in [ROOT, os.path.join(ROOT, "twin"), os.path.join(ROOT, "base_paper")]:
     if p not in sys.path:
         sys.path.insert(0, p)
 
-from src.models.twindrive_v1 import TwinDriveV1
-from src.models.twindrive_v2 import TwinDriveV2, TwinDriveV2LaneFix
 from src.postprocess.trajectory import TrajectoryEngine
-from src.utils.split_data import ROOT as DATA_ROOT
+from src.utils.checkpoints import load_model
+from src.utils.dataset import validation_transform
+from src.utils.evaluation import check_logits, fp32_evaluation
+from src.utils.frame_geometry import FrameGeometry, validate_frame
+from src.utils.inference_io import check_destination, save_image, select_images, staged_output, verify_video, video_rate
+from src.utils.inference_options import (DEFAULT_RESIZE, DEFAULT_SMOOTHING, DEFAULT_THRESHOLD, RESIZE_MODES,
+                                         add_inference_arguments, positive_samples, validate_smoothing,
+                                         validate_threshold)
+from src.utils.split_data import ROOT as DATA_ROOT, SIZE
 
-try:
-    from base_paper.model.TwinLite import TwinLiteNet as BaseTwinLiteNet
-except ImportError:
-    try:
-        from model.TwinLite import TwinLiteNet as BaseTwinLiteNet
-    except ImportError:
-        BaseTwinLiteNet = None
 
-ARCHS = {"v1": TwinDriveV1, "v2": TwinDriveV2, "v2lf": TwinDriveV2LaneFix}
-if BaseTwinLiteNet is not None:
-    ARCHS["base"] = BaseTwinLiteNet
+@dataclass(frozen=True)
+class SegmentationPrediction:
+    """Model-resolution foreground probabilities and binary masks before trajectory fitting."""
+    road_prob: np.ndarray
+    lane_prob: np.ndarray
+    ego_prob: Optional[np.ndarray]
+    road_mask: np.ndarray
+    lane_mask: np.ndarray
+    raw_ego_mask: Optional[np.ndarray]
+    constrained_ego_mask: Optional[np.ndarray]
+    fps: float
+    geometry: FrameGeometry
 
 
 class HUDVisualizer:
@@ -69,94 +80,75 @@ class HUDVisualizer:
             pts_right = np.array([np.transpose(np.vstack([right_x, right_y]))], dtype=np.int32)
             cv2.polylines(overlay, pts_right, isClosed=False, color=(255, 255, 0), thickness=4)
 
-        # 4. Draw Center Telemetry Line & Vehicle Camera Reference
-        cam_center_x = int(width / 2.0)
-        lane_center_x = int(trajectory_data["lane_center_x"])
-        bottom_y = height - 20
+        # Place both anchors at the row used for the offset measurement.
+        offset = trajectory_data["offset_cm"]
+        offset_label = "unavailable"
+        if offset is not None:
+            y = round(trajectory_data["ref_y"])
+            camera = (round(trajectory_data["camera_center_x"]), y)
+            target = (round(trajectory_data["lane_center_x"]), y)
+            cv2.circle(overlay, camera, 8, (0, 0, 255), -1)
+            cv2.circle(overlay, target, 8, (0, 255, 0), -1)
+            cv2.line(overlay, camera, target, (0, 255, 255), 3)
+            offset_label = f"{abs(offset):.1f} cm ({trajectory_data['direction']})"
 
-        # Draw vehicle midpoint anchor (Red)
-        cv2.circle(overlay, (cam_center_x, bottom_y), 8, (0, 0, 255), -1)
-        # Draw path centerline target anchor (Green)
-        cv2.circle(overlay, (lane_center_x, bottom_y), 8, (0, 255, 0), -1)
-        # Connecting line
-        cv2.line(overlay, (cam_center_x, bottom_y), (lane_center_x, bottom_y), (0, 255, 255), 3)
+        # Fit the dashboard into narrow source frames without stretching the image.
+        mode = trajectory_data["mode"]
+        color = (0, 255, 120) if mode == "LANE_GUIDANCE" else (0, 180, 255)
+        scale = min(1.0, width / 420, height / 220)
+        def point(x, y):
+            return round(x * scale), round(y * scale)
 
-        # 5. Render Dark Telemetry Dashboard Header Box
-        cv2.rectangle(overlay, (10, 10), (410, 105), (15, 23, 42), -1)
-        cv2.rectangle(overlay, (10, 10), (410, 105), (51, 65, 85), 1)
-
-        # Render Live Telemetry Text Metrics
-        mode_str = trajectory_data["mode"]
-        offset_val = abs(trajectory_data["offset_cm"])
-        direction_str = trajectory_data["direction"]
-
-        mode_color = (0, 255, 120) if mode_str == "LANE_GUIDANCE" else (0, 180, 255)
-
-        cv2.putText(overlay, f"MODE: {mode_str}", (20, 32), cv2.FONT_HERSHEY_SIMPLEX, 0.45, mode_color, 1, cv2.LINE_AA)
-        cv2.putText(overlay, f"OFFSET: {offset_val:.1f} cm ({direction_str})", (20, 56), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (241, 245, 249), 1, cv2.LINE_AA)
-        cv2.putText(overlay, f"INFERENCE SPEED: {fps:.1f} FPS", (20, 80), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (56, 189, 248), 1, cv2.LINE_AA)
+        cv2.rectangle(overlay, point(10, 10), point(410, 105), (15, 23, 42), -1)
+        cv2.rectangle(overlay, point(10, 10), point(410, 105), (51, 65, 85), 1)
+        for text, y, size, tint in [
+            (f"MODE: {mode}", 32, 0.45, color),
+            (f"OFFSET: {offset_label}", 56, 0.5, (241, 245, 249)),
+            (f"INFERENCE SPEED: {fps:.1f} FPS", 80, 0.48, (56, 189, 248)),
+        ]:
+            cv2.putText(overlay, text, point(20, y), cv2.FONT_HERSHEY_SIMPLEX, size * scale, tint, 1, cv2.LINE_AA)
 
         return overlay
 
 
 class ADASInferencePipeline:
     """Executes end-to-end model inference, trajectory post-processing, and HUD generation."""
-    def __init__(self, weights_path="twin/weights/best_model.pth", device=None, lane_thresh=0.50, ema_alpha=0.0,
-                 use_ego=False, arch="auto"):
-        self.device = device if device else torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        self.lane_thresh = lane_thresh
+    def __init__(self, weights_path=None, device=None, lane_thresh=DEFAULT_THRESHOLD, ema_alpha=0.0,
+                 use_ego=False, arch="auto", *, road_thresh=DEFAULT_THRESHOLD, ego_thresh=DEFAULT_THRESHOLD,
+                 resize_mode=DEFAULT_RESIZE, fallback_policy=None):
+        if resize_mode not in RESIZE_MODES:
+            raise ValueError(f"Unknown resize mode {resize_mode!r}")
+        ema_alpha = validate_smoothing(ema_alpha)
+        self.resize_mode = resize_mode
+        self.road_thresh = validate_threshold(road_thresh)
+        self.lane_thresh = validate_threshold(lane_thresh)
+        self.ego_thresh = validate_threshold(ego_thresh)
+        self.device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
         self.use_ego = use_ego
-        print(f"\nInitializing ADAS Pipeline on Hardware: {self.device}")
+        print(f"Initializing ADAS pipeline on {self.device} (FP32)")
+        self.model, self.arch = load_model(arch, weights_path, self.device)
+        ego_mode = "road-constrained" if self.use_ego else "off"
+        if self.arch in ("v1", "base"):
+            ego_mode = "unavailable"
+        print(f"Inference thresholds | road > {self.road_thresh} | lane > {self.lane_thresh} "
+              f"| ego > {self.ego_thresh} | HUD/fallback ego {ego_mode} | resize {resize_mode}")
+        self.transform = validation_transform(base=self.arch == "base")
 
-        if not os.path.exists(weights_path):
-            raise FileNotFoundError(f"Checkpoint '{weights_path}' not found (refusing to run a randomly initialised model)")
-        checkpoint = torch.load(weights_path, map_location=self.device)
-
-        detected_arch = None
-        if isinstance(checkpoint, dict) and "model_state_dict" in checkpoint:
-            detected_arch = checkpoint.get("args", {}).get("arch")
-            state = checkpoint["model_state_dict"]
-        else:
-            state = checkpoint
-
-        # Strip DataParallel prefix if present
-        state = {k.replace("module.", "", 1): v for k, v in state.items()}
-
-        if arch and arch != "auto":
-            self.arch = arch
-        elif detected_arch:
-            self.arch = detected_arch
-        else:
-            # Heuristic detection from state dictionary keys
-            if any(k.startswith(("up_1_1", "classifier_1", "level3")) for k in state.keys()):
-                self.arch = "base"
-            elif any(k.startswith("ego_decoder") for k in state.keys()):
-                self.arch = "v2lf" if any("up1" in k for k in state.keys()) else "v2"
-            else:
-                self.arch = "v1"
-
-        if self.arch not in ARCHS:
-            raise ValueError(f"Unknown architecture '{self.arch}'. Available: {list(ARCHS.keys())}")
-
-        self.model = ARCHS[self.arch]().to(self.device)
-        self.model.load_state_dict(state)
-        print(f"  --> Successfully loaded {self.arch} model weights from: '{weights_path}'")
-
-        self.model.eval()
-
-        # Warm-up: the first CUDA calls include kernel selection and memory setup, so time only after these
-        with torch.no_grad():
-            dummy = torch.zeros(1, 3, 360, 640, device=self.device)
+        # Warm up the same precision and kernels used for measured frames.
+        with torch.inference_mode(), fp32_evaluation(self.device):
+            dummy = torch.zeros(1, 3, SIZE[1], SIZE[0], device=self.device, dtype=torch.float32)
             for _ in range(10):
-                self.model(dummy)
+                outputs = self.model(dummy)
+            check_logits(outputs, "inference warm-up")
         self._sync()
-        self.trajectory_engine = TrajectoryEngine(image_shape=(640, 360), ema_alpha=ema_alpha)
+        self.trajectory_engine = TrajectoryEngine(image_shape=SIZE, ema_alpha=ema_alpha,
+                                                  fallback_policy=fallback_policy)
         self.hud_visualizer = HUDVisualizer()
 
     def _sync(self):
         """CUDA runs asynchronously; wait for queued GPU work so timings measure real compute."""
         if self.device.type == "cuda":
-            torch.cuda.synchronize()
+            torch.cuda.synchronize(self.device)
 
     def _extract_prob(self, logits):
         """Extracts foreground class-1 probability (H, W). Handles 1-channel sigmoid or 2-channel softmax."""
@@ -164,54 +156,63 @@ class ADASInferencePipeline:
             return torch.softmax(logits, dim=1)[0, 1].float().cpu().numpy()
         return torch.sigmoid(logits)[0, 0].float().cpu().numpy()
 
-    def process_image(self, bgr_image):
-        orig_h, orig_w, _ = bgr_image.shape
+    @torch.inference_mode()
+    def predict(self, bgr_image) -> SegmentationPrediction:
+        """Predict all available heads without rendering or advancing trajectory smoothing."""
+        geometry = FrameGeometry.for_frame(bgr_image, self.resize_mode)
+        rgb = cv2.cvtColor(bgr_image, cv2.COLOR_BGR2RGB)
+        image = self.transform(image=geometry.prepare(rgb))["image"]
+        tensor_img = image.unsqueeze(0).contiguous().to(self.device, dtype=torch.float32)
 
-        # Resize to network input resolution (640x360)
-        resized_frame = cv2.resize(bgr_image, (640, 360), interpolation=cv2.INTER_LINEAR)
-        rgb_frame = cv2.cvtColor(resized_frame, cv2.COLOR_BGR2RGB)
-
-        # Normalize and convert to tensor
-        norm_img = rgb_frame.astype(np.float32) / 255.0
-        if self.arch != "base":
-            mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
-            std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
-            norm_img = (norm_img - mean) / std
-
-        tensor_img = torch.from_numpy(norm_img).permute(2, 0, 1).unsqueeze(0).float().to(self.device)
-
-        # Forward pass (model-only latency, synchronised so the GPU has actually finished)
-        self._sync()
-        start_time = time.perf_counter()
-        with torch.no_grad():
+        with fp32_evaluation(self.device):
+            self._sync()
+            start_time = time.perf_counter()
             outputs = self.model(tensor_img)
-        self._sync()
-        inference_time = time.perf_counter() - start_time
+            self._sync()
+            inference_time = time.perf_counter() - start_time
+            check_logits(outputs, "inference frame")
         fps = 1.0 / max(inference_time, 1e-5)
 
-        # Compute Class Probabilities
-        drivable_prob = self._extract_prob(outputs[0])
+        road_prob = self._extract_prob(outputs[0])
         lane_prob = self._extract_prob(outputs[1])
-
-        # Thresholding (0.5 = the decision boundary the loss was trained with)
-        drivable_mask = (drivable_prob > 0.5).astype(np.uint8)
+        ego_prob = self._extract_prob(outputs[2]) if len(outputs) > 2 else None
+        if geometry.content_size != SIZE:
+            # Padding has no source pixels, even if the model assigns it high confidence.
+            valid = np.zeros(SIZE[::-1], dtype=bool)
+            geometry.content(valid)[:] = True
+            for prob in (road_prob, lane_prob, ego_prob):
+                if prob is not None:
+                    prob[~valid] = 0
+        road_mask = (road_prob > self.road_thresh).astype(np.uint8)
         lane_mask = (lane_prob > self.lane_thresh).astype(np.uint8)
-        # v2 also predicts the ego lane; keep it inside the drivable area
-        ego_mask = ((self._extract_prob(outputs[2]) > 0.5) & (drivable_mask > 0)).astype(np.uint8) \
-            if self.use_ego and len(outputs) > 2 else None
+        raw_ego_mask = constrained_ego_mask = None
+        if ego_prob is not None:
+            raw_ego_mask = (ego_prob > self.ego_thresh).astype(np.uint8)
+            constrained_ego_mask = raw_ego_mask & road_mask
+        return SegmentationPrediction(
+            road_prob=road_prob, lane_prob=lane_prob, ego_prob=ego_prob,
+            road_mask=road_mask, lane_mask=lane_mask, raw_ego_mask=raw_ego_mask,
+            constrained_ego_mask=constrained_ego_mask, fps=fps, geometry=geometry,
+        )
 
-        # Trajectory & Geometry Post-Processing
-        trajectory_data = self.trajectory_engine.process_frame(drivable_mask, lane_mask, ego_mask, lane_prob=lane_prob)
-
-        # Draw HUD Overlay
-        hud_frame = self.hud_visualizer.draw_hud(resized_frame, drivable_mask, lane_mask, trajectory_data, fps=fps,
-                                                 ego_mask=ego_mask)
-
-        # Upscale back to source resolution if necessary
-        if (orig_w, orig_h) != (640, 360):
-            hud_frame = cv2.resize(hud_frame, (orig_w, orig_h), interpolation=cv2.INTER_LINEAR)
-
-        return hud_frame, trajectory_data, fps
+    def process_image(self, bgr_image):
+        prediction = self.predict(bgr_image)
+        geometry = prediction.geometry
+        engine = self.trajectory_engine
+        if geometry.content_size != (engine.W, engine.H):
+            self.trajectory_engine = TrajectoryEngine(image_shape=geometry.content_size, ema_alpha=engine.ema_alpha,
+                                                      fallback_policy=engine.fallback_policy)
+        ego_mask = prediction.constrained_ego_mask if self.use_ego else None
+        fitted = self.trajectory_engine.process_frame(
+            geometry.content(prediction.road_mask), geometry.content(prediction.lane_mask),
+            geometry.content(ego_mask), lane_prob=geometry.content(prediction.lane_prob)
+        )
+        trajectory_data = geometry.source_trajectory(fitted)
+        hud_frame = self.hud_visualizer.draw_hud(
+            bgr_image, geometry.source_mask(prediction.road_mask), geometry.source_mask(prediction.lane_mask),
+            trajectory_data, fps=prediction.fps, ego_mask=geometry.source_mask(ego_mask)
+        )
+        return hud_frame, trajectory_data, prediction.fps
 
 
 def run_batch_inference(
@@ -220,135 +221,128 @@ def run_batch_inference(
     max_samples=10,
     random_sample=False,
     bdd_only=False,
-    lane_thresh=0.50,
-    weights_path="twin/weights/best_model.pth",
+    lane_thresh=DEFAULT_THRESHOLD,
+    weights_path=None,
     use_ego=False,
     arch="auto",
+    *,
+    road_thresh=DEFAULT_THRESHOLD,
+    ego_thresh=DEFAULT_THRESHOLD,
+    resize_mode=DEFAULT_RESIZE,
 ):
-    """Runs batch inference with sampling options and configurable lane sensitivity."""
-    os.makedirs(output_dir, exist_ok=True)
-    pipeline = ADASInferencePipeline(weights_path=weights_path, lane_thresh=lane_thresh, use_ego=use_ego, arch=arch)
+    """Run selected images independently, failing on any unreadable input or unsuccessful write."""
+    output = Path(output_dir)
+    paths = select_images(Path(source_dir), output, max_samples, random_sample, bdd_only)
+    if output.exists() and not output.is_dir():
+        raise NotADirectoryError(f"Expected an output directory at '{output}'")
 
-    if not os.path.exists(source_dir):
-        print(f"Source path '{source_dir}' does not exist!")
-        return
+    pipeline = None
+    elapsed_ms = 0.0
+    for index, path in enumerate(paths, 1):
+        target = output / f"hud_{path.name}"
+        check_destination(path, target)
+        image = cv2.imread(str(path))
+        if image is None:
+            raise OSError(f"Could not decode image '{path}'")
+        if pipeline is None:
+            pipeline = ADASInferencePipeline(weights_path=weights_path, use_ego=use_ego, arch=arch,
+                                             road_thresh=road_thresh, lane_thresh=lane_thresh,
+                                             ego_thresh=ego_thresh, resize_mode=resize_mode)
+        annotated, data, fps = pipeline.process_image(image)
+        save_image(target, annotated)
+        elapsed_ms += 1000.0 / fps
+        offset = "unavailable" if data["offset_cm"] is None else f"{data['offset_cm']:.1f} cm ({data['direction']})"
+        print(f"[{index:02d}/{len(paths):02d}] Processed '{path.name}' | Speed: {fps:.1f} FPS | "
+              f"Mode: {data['mode']} | Offset: {offset} -> Saved to '{target}'")
 
-    # Check if the user passed a direct file path instead of a folder
-    if os.path.isfile(source_dir):
-        target_dir = os.path.dirname(source_dir)
-        fname = os.path.basename(source_dir)
-        selected_files = [fname]
-        source_dir = target_dir  # Reassign so the loop builds the path correctly
-    else:
-        # Standard directory batch processing
-        all_files = [f for f in os.listdir(source_dir) if f.lower().endswith((".png", ".jpg", ".jpeg"))]
-
-        if bdd_only:
-            all_files = [f for f in all_files if not f.startswith("idd_lite")]
-
-        if not all_files:
-            print(f"No valid image files matched in '{source_dir}'!")
-            return
-
-        if random_sample:
-            selected_files = random.sample(all_files, min(max_samples, len(all_files)))
-        else:
-            selected_files = sorted(all_files)[:max_samples]
-
-    print("=" * 65)
-    print(f"        RUNNING ADAS TELEMETRY INFERENCE ON {len(selected_files)} FRAMES")
-    print("=" * 65)
-
-    latencies = []
-    for i, fname in enumerate(selected_files):
-        img_path = os.path.join(source_dir, fname)
-        raw_img = cv2.imread(img_path)
-
-        if raw_img is None:
-            continue
-
-        annotated_frame, traj_data, fps = pipeline.process_image(raw_img)
-        latencies.append(1000.0 / fps)
-
-        out_path = os.path.join(output_dir, f"hud_{fname}")
-        cv2.imwrite(out_path, annotated_frame)
-
-        print(
-            f"[{i+1:02d}/{len(selected_files):02d}] Processed '{fname}' | "
-            f"Speed: {fps:.1f} FPS | "
-            f"Mode: {traj_data['mode']} | "
-            f"Offset: {traj_data['offset_cm']:.1f} cm ({traj_data['direction']}) -> Saved to '{out_path}'"
-        )
-
-    print("=" * 65)
-    if latencies:
-        mean_ms = sum(latencies) / len(latencies)
-        print(f"Model-only latency: {mean_ms:.2f} ms/frame mean (~{1000.0 / mean_ms:.0f} FPS), "
-              f"batch 1, fp32, {pipeline.device}")
-    print(f"Inference complete! Annotated HUD frames saved inside: '{output_dir}/'")
-    print("=" * 65)
+    mean_ms = elapsed_ms / len(paths)
+    print(f"Model-only latency: {mean_ms:.2f} ms/frame mean (~{1000.0 / mean_ms:.0f} FPS), "
+          f"batch 1, fp32, {pipeline.device}")
 
 
-def run_video_inference(video_path, output_path, weights_path="twin/weights/best_model.pth", lane_thresh=0.50,
-                        ema_alpha=0.4, use_ego=False, arch="auto"):
-    """Runs the HUD over a video; consecutive frames are temporally smoothed (ema_alpha = weight of the newest frame)."""
-    cap = cv2.VideoCapture(video_path)
-    if not cap.isOpened():
-        raise FileNotFoundError(f"Could not open video '{video_path}'")
-    fps_in = cap.get(cv2.CAP_PROP_FPS) or 30.0
-    pipeline = ADASInferencePipeline(weights_path=weights_path, lane_thresh=lane_thresh, ema_alpha=ema_alpha,
-                                     use_ego=use_ego, arch=arch)
-    os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
+def run_video_inference(video_path, output_path, weights_path=None, lane_thresh=DEFAULT_THRESHOLD,
+                        ema_alpha=DEFAULT_SMOOTHING, use_ego=False, arch="auto", *,
+                        road_thresh=DEFAULT_THRESHOLD, ego_thresh=DEFAULT_THRESHOLD, resize_mode=DEFAULT_RESIZE):
+    """Write a constant-size MP4 and verify the decoded output before publishing it."""
+    source, target = Path(video_path), Path(output_path)
+    if not source.is_file():
+        raise FileNotFoundError(f"Missing video file '{source}'")
+    check_destination(source, target)
+    if target.suffix.lower() != ".mp4":
+        raise ValueError("Video output must be an .mp4 file")
+    ema_alpha = validate_smoothing(ema_alpha)
 
-    writer, latencies, modes = None, [], {}
-    while True:
-        ok, frame = cap.read()
-        if not ok:
-            break
-        annotated, traj_data, fps = pipeline.process_image(frame)
-        if writer is None:
-            h, w = annotated.shape[:2]
-            writer = cv2.VideoWriter(output_path, cv2.VideoWriter_fourcc(*"mp4v"), fps_in, (w, h))
-        writer.write(annotated)
-        latencies.append(1000.0 / fps)
-        modes[traj_data["mode"]] = modes.get(traj_data["mode"], 0) + 1
-    cap.release()
-    if writer is not None:
-        writer.release()
+    count, elapsed_ms, modes = 0, 0.0, Counter()
+    with staged_output(target) as staged:
+        cap = cv2.VideoCapture(str(source))
+        try:
+            if not cap.isOpened():
+                raise OSError(f"Could not open video '{source}'")
+            fps_in = video_rate(cap, source)
+            expected = cap.get(cv2.CAP_PROP_FRAME_COUNT)
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                raise OSError(f"No decodable frames in '{source}'")
+            validate_frame(frame)
+            size = frame.shape[:2][::-1]
+            if any(n % 2 for n in size):
+                raise ValueError(f"MP4 requires even frame dimensions to avoid cropping, got {size}")
+            pipeline = ADASInferencePipeline(weights_path=weights_path, ema_alpha=ema_alpha,
+                                             use_ego=use_ego, arch=arch, road_thresh=road_thresh,
+                                             lane_thresh=lane_thresh, ego_thresh=ego_thresh, resize_mode=resize_mode)
+            writer = cv2.VideoWriter(str(staged), cv2.VideoWriter_fourcc(*"mp4v"), fps_in, size)
+            try:
+                if not writer.isOpened():
+                    raise OSError(f"Could not open video writer for '{target}'")
+                while ok:
+                    validate_frame(frame)
+                    if frame.shape[:2][::-1] != size:
+                        raise ValueError(f"Frame size changed at frame {count + 1} in '{source}'")
+                    annotated, data, fps = pipeline.process_image(frame)
+                    validate_frame(annotated)
+                    if annotated.shape != frame.shape:
+                        raise ValueError(f"HUD size changed at frame {count + 1}")
+                    writer.write(annotated)
+                    elapsed_ms += 1000.0 / fps
+                    modes[data["mode"]] += 1
+                    count += 1
+                    ok, frame = cap.read()
+                if math.isfinite(expected) and expected > 0 and count != round(expected):
+                    raise OSError(f"Decoded {count} frames from '{source}', expected {expected:g}")
+            finally:
+                writer.release()
+        finally:
+            cap.release()
+        verify_video(staged, size, fps_in, count)
 
-    print("=" * 65)
-    if latencies:
-        mean_ms = sum(latencies) / len(latencies)
-        print(f"{len(latencies)} frames | model-only latency {mean_ms:.2f} ms/frame (~{1000.0 / mean_ms:.0f} FPS)")
-        print("Modes: " + ", ".join(f"{m} {n}" for m, n in modes.items()))
-    print(f"Annotated video saved to '{output_path}'")
-    print("=" * 65)
+    mean_ms = elapsed_ms / count
+    print(f"{count} frames | model-only latency {mean_ms:.2f} ms/frame (~{1000.0 / mean_ms:.0f} FPS)")
+    print("Modes: " + ", ".join(f"{m} {n}" for m, n in modes.items()))
+    print(f"Annotated video saved to '{target}'")
 
 
-if __name__ == "__main__":
+def main(argv=None):
     parser = argparse.ArgumentParser(description="TwinDrive Real-Time ADAS Telemetry Engine")
-    parser.add_argument("--source", type=str, default=str(DATA_ROOT / "val/images"))
+    inputs = parser.add_mutually_exclusive_group()
+    inputs.add_argument("--source", type=str, default=str(DATA_ROOT / "val/images"))
     parser.add_argument("--output", type=str, default="twin/outputs/predictions")
-    parser.add_argument("--samples", type=int, default=10)
+    parser.add_argument("--samples", type=positive_samples, default=10)
     parser.add_argument("--random", action="store_true", help="Sample images randomly rather than alphabetically")
     parser.add_argument("--bdd-only", action="store_true", help="Filter for BDD100K images (exclude IDD Lite)")
-    parser.add_argument("--lane-thresh", type=float, default=0.50, help="Confidence threshold for lane extraction")
-    parser.add_argument("--weights", type=str, default="twin/weights/best_model.pth")
-    parser.add_argument("--video", type=str, default=None, help="Process a video file instead of images")
-    parser.add_argument("--smooth", type=float, default=0.4,
-                        help="Video only: EMA weight of the newest frame for the trajectory (0 = no smoothing)")
-    parser.add_argument("--use-ego", action="store_true",
-                        help="v2 only: draw the ego-lane prediction and use it as the trajectory fallback")
+    add_inference_arguments(parser)
+    parser.add_argument("--weights", help="Explicit checkpoint (auto/v2lf default: g3 Experiment A)")
+    inputs.add_argument("--video", type=str, default=None, help="Process a video file instead of images")
     parser.add_argument("--arch", choices=["v1", "v2", "v2lf", "base", "auto"], default="auto",
                         help="Model architecture (default: auto-detected from weights)")
 
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    options = dict(weights_path=args.weights, use_ego=args.use_ego, arch=args.arch, resize_mode=args.resize_mode,
+                   road_thresh=args.road_thresh, lane_thresh=args.lane_thresh, ego_thresh=args.ego_thresh)
 
-    if args.video:
+    if args.video is not None:
         out = args.output if args.output.lower().endswith(".mp4") else os.path.join(args.output, "hud_video.mp4")
-        run_video_inference(args.video, out, weights_path=args.weights, lane_thresh=args.lane_thresh,
-                            ema_alpha=args.smooth, use_ego=args.use_ego, arch=args.arch)
-        sys.exit(0)
+        run_video_inference(args.video, out, ema_alpha=args.smooth, **options)
+        return
 
     run_batch_inference(
         source_dir=args.source,
@@ -356,8 +350,12 @@ if __name__ == "__main__":
         max_samples=args.samples,
         random_sample=args.random,
         bdd_only=args.bdd_only,
-        lane_thresh=args.lane_thresh,
-        weights_path=args.weights,
-        use_ego=args.use_ego,
-        arch=args.arch,
+        **options,
     )
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, cv2.error, FloatingPointError) as error:
+        sys.exit(f"Inference failed: {error}")

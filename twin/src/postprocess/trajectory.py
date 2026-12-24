@@ -1,12 +1,15 @@
 import numpy as np
 import cv2
 
+from .fallback import FallbackPolicy
+
 class TrajectoryEngine:
     """
     Processes raw binary segmentation masks into physical telemetry,
     trajectory polynomials, and mode-switching logic.
     """
-    def __init__(self, image_shape=(640, 360), ema_alpha=0.0):
+    def __init__(self, image_shape=(640, 360), ema_alpha=0.0, *, fallback_policy=None):
+        self.fallback_policy = fallback_policy if fallback_policy is not None else FallbackPolicy()
         self.W, self.H = image_shape[0], image_shape[1]
         self.cam_center_x = self.W // 2
 
@@ -28,6 +31,7 @@ class TrajectoryEngine:
     def reset(self):
         """Forget smoothing state (call between unrelated images or video clips)."""
         self._ema_offset = None
+        self._ema_mode = None
 
     # A fitted boundary is only used (and drawn) when the model is confident about the line's pixels and the
     # curve actually follows them. Otherwise that side is treated as "not seen".
@@ -45,12 +49,13 @@ class TrajectoryEngine:
 
         # Default fallback payload
         traj_data = {
-            "mode": "UNMARKED_CORRIDOR_FALLBACK",
+            "mode": "NO_DETECTION",
+            "fallback_rejections": {},
             "left_x": None, "left_y": None,
             "right_x": None, "right_y": None,
-            "lane_center_x": self.cam_center_x,
-            "offset_cm": 0.0,
-            "direction": "CENTER"
+            "lane_center_x": None, "ref_y": None,
+            "offset_cm": None,
+            "direction": "UNKNOWN"
         }
 
         # 1. ROI Mask: Ignore upper 50% of the image (sky, trees, powerlines). Starting just below the horizon
@@ -66,7 +71,7 @@ class TrajectoryEngine:
         # 2. Area Thresholding (Must be at least 0.4% of the image to be a real lane)
         min_pixels = int(self.H * self.W * 0.004)
         if np.count_nonzero(clean_lanes) < min_pixels:
-            return self._smooth(self._fallback(drivable_mask, ego_mask, traj_data))
+            return self._fallback(drivable_mask, ego_mask, traj_data)
 
         # 3. Contour Extraction & Filtering
         contours, _ = cv2.findContours(clean_lanes, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
@@ -88,7 +93,7 @@ class TrajectoryEngine:
             valid_lines.append(cnt.reshape(-1, 2))
 
         if not valid_lines:
-            return self._smooth(self._fallback(drivable_mask, ego_mask, traj_data))
+            return self._fallback(drivable_mask, ego_mask, traj_data)
 
         # 4. Pick the ego-lane boundaries: on each side, the line whose near (bottom) end is closest to
         #    the camera centre. Merging every line on a side would mix in the neighbouring lanes' markings.
@@ -124,7 +129,7 @@ class TrajectoryEngine:
             traj_data["lane_center_x"] = float(center_x)
             traj_data["ref_y"] = float(ref_y)
         else:
-            return self._smooth(self._fallback(drivable_mask, ego_mask, traj_data))
+            return self._fallback(drivable_mask, ego_mask, traj_data)
 
         return self._smooth(traj_data)
 
@@ -199,44 +204,57 @@ class TrajectoryEngine:
         traj_data["lane_center_x"] = float(np.clip(center_x, 0, self.W))
         return traj_data
 
-    def _smooth(self, traj_data):
+    def _smooth(self, traj_data, component=None):
         """Exponential moving average of the lane-centre offset across video frames."""
+        if self._ema_mode != traj_data["mode"]:
+            self.reset()
+            self._ema_mode = traj_data["mode"]
         a = self.ema_alpha
         if a > 0:
             # Smooth the centre expressed at the bottom-row scale, so frames measured at different rows mix fairly
             scale = self._perspective_scale(traj_data.get("ref_y", self.H - 1))
             offset_bottom = (traj_data["lane_center_x"] - self.cam_center_x) / scale
             if self._ema_offset is not None:
-                offset_bottom = a * offset_bottom + (1 - a) * self._ema_offset
+                blended = a * offset_bottom + (1 - a) * self._ema_offset
+                # A previous frame must never move a validated target into a hole or outside the mask.
+                if component is None or self._valid_target(self.cam_center_x + blended * scale,
+                                                            traj_data["ref_y"], component):
+                    offset_bottom = blended
             self._ema_offset = offset_bottom
             traj_data["lane_center_x"] = self.cam_center_x + offset_bottom * scale
         return self._set_offset(traj_data)
 
+    def _valid_target(self, x, y, component):
+        displacement = abs(x - self.cam_center_x)
+        return (0 <= round(x) < self.W and component[round(y), round(x)]
+                and displacement <= self.fallback_policy.max_displacement * self.W
+                and displacement * self.cm_per_pixel / self._perspective_scale(y) < 450)
+
     def _fallback(self, drivable_mask, ego_mask, traj_data):
-        """No usable lane markings: follow the predicted ego lane if there is one, else the whole drivable area."""
-        min_pixels = int(self.H * self.W * 0.01)
-        if ego_mask is not None and np.count_nonzero(ego_mask[int(self.H * 0.55):, :]) >= min_pixels:
-            traj_data["mode"] = "EGO_LANE_FALLBACK"
-            return self._fallback_to_region(ego_mask, traj_data)
-        return self._fallback_to_region(drivable_mask, traj_data)
+        """Validate each candidate independently. Keep segmentation visible on abstention."""
+        if ego_mask is not None:
+            ego_mask = (ego_mask > 0) & (drivable_mask > 0)
+        for head, mask, mode in (("ego", ego_mask, "EGO_LANE_FALLBACK"),
+                                 ("road", drivable_mask, "UNMARKED_CORRIDOR_FALLBACK")):
+            if mask is None:
+                continue
+            component, center, reason = self.fallback_policy.select(mask)
+            if reason is None and not self._valid_target(*center, component):
+                reason = "offset_limit"
+            if reason is not None:
+                traj_data["fallback_rejections"][head] = reason
+                continue
+            traj_data.update(mode=mode, lane_center_x=center[0], ref_y=center[1])
+            self._draw_region_edges(component, traj_data)
+            return self._smooth(traj_data, component)
 
-    def _fallback_to_region(self, region_mask, traj_data):
-        """Calculates the region's centre of mass and extracts its outer corridor edges."""
-        # Keep only the largest connected patch: stray specks (reflections, pavement) would otherwise
-        # become the "leftmost road pixel" on some rows and bend the corridor edges
-        count, labels, stats, _ = cv2.connectedComponentsWithStats(region_mask.astype(np.uint8), connectivity=8)
-        if count > 2:
-            largest = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
-            region_mask = (labels == largest).astype(np.uint8)
-        # 1. Calculate Telemetry (Center of Mass of the near half of the frame)
-        near = np.zeros_like(region_mask)
-        near[int(self.H * 0.55):, :] = region_mask[int(self.H * 0.55):, :]
-        M = cv2.moments(near)
-        if M["m00"] > 0:
-            traj_data["lane_center_x"] = M["m10"] / M["m00"]
-            traj_data["ref_y"] = M["m01"] / M["m00"]   # centroid row, for the perspective-correct cm conversion
+        self.reset()
+        if np.any(drivable_mask):
+            traj_data["mode"] = "DRIVABLE_AREA_ONLY"
+        return traj_data
 
-        # 2. Extract Outer Boundaries for HUD Visuals
+    def _draw_region_edges(self, region_mask, traj_data):
+        """Fit HUD edges only for an accepted component."""
         left_pts = []
         right_pts = []
         start_y = int(self.H * 0.55)
@@ -264,4 +282,3 @@ class TrajectoryEngine:
                 plot_y = np.linspace(y_lo, y_hi, num=20).astype(np.int32)
                 traj_data[f"{side}_x"], traj_data[f"{side}_y"] = poly(plot_y).astype(np.int32), plot_y
 
-        return traj_data

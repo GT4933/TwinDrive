@@ -51,6 +51,14 @@ def fp32_evaluation(device):
             cudnn.conv.fp32_precision, matmul.fp32_precision, cudnn.benchmark, cudnn.deterministic = previous
 
 
+def check_logits(outputs, context):
+    """Reject invalid model output before thresholding can hide it as background."""
+    if any(x.dtype != torch.float32 for x in outputs):
+        raise ValueError(f"Expected FP32 logits in {context}")
+    if not torch.stack([torch.isfinite(x).all() for x in outputs]).all():
+        raise FloatingPointError(f"Non-finite logits in {context}")
+
+
 def twin_binary(logits, threshold=0.5):
     return torch.sigmoid(logits[:, 0]) > threshold
 
@@ -74,7 +82,7 @@ def selection_score(metrics):
 
 
 def evaluate_batches(model, loader, device, *, criterion=None, weighting=None, threshold=0.5,
-                     to_binary=twin_binary, description=None):
+                     to_binary=twin_binary, description=None, lane_report=None):
     """Return optional global validation loss and split-wide metrics from a single pass."""
     if not 0 <= threshold <= 1:
         raise ValueError("Evaluation threshold must be in [0, 1]")
@@ -90,15 +98,14 @@ def evaluate_batches(model, loader, device, *, criterion=None, weighting=None, t
     seen = 0
     with fp32_evaluation(device):
         for index, batch in enumerate(batches, 1):
+            if lane_report is not None:
+                batch, names = batch
             images = batch[0].to(device, dtype=torch.float32, non_blocking=True)
             road, lanes, valid = (t.to(device, non_blocking=True) for t in batch[1:4])
             target_ego = batch[4].to(device, non_blocking=True) if len(batch) > 4 else None
             outputs = model(images)
             seen += len(images)
-            if any(x.dtype != torch.float32 for x in outputs):
-                raise ValueError("Evaluation requires FP32 logits")
-            if not torch.stack([torch.isfinite(x).all() for x in outputs]).all():
-                raise FloatingPointError(f"Non-finite logits in validation batch {index}")
+            check_logits(outputs, f"validation batch {index}")
             pred = to_binary(outputs[0], threshold)
             if semantic:
                 bdd.update(pred, road)
@@ -112,7 +119,11 @@ def evaluate_batches(model, loader, device, *, criterion=None, weighting=None, t
                 checked_loss(losses, weighting, f"validation batch {index}")
             if is_bdd.any():
                 bdd.update(pred[is_bdd], road[is_bdd])
-                lane.update(to_binary(outputs[1][is_bdd], threshold), lanes[is_bdd])
+                lane_pred = to_binary(outputs[1][is_bdd], threshold)
+                lane.update(lane_pred, lanes[is_bdd])
+                if lane_report is not None:
+                    selected = [name for name, weight in zip(names, batch[3].tolist(), strict=True) if weight > 0.5]
+                    lane_report.update(selected, lane_pred.cpu().numpy(), batch[2].numpy()[batch[3].numpy() > 0.5])
                 if target_ego is not None:
                     ego.update(to_binary(outputs[2][is_bdd], threshold), target_ego[is_bdd])
             if (~is_bdd).any():

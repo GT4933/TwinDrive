@@ -22,6 +22,8 @@ from src.models.twindrive_v1 import TwinDriveV1
 from src.models.twindrive_v2 import TwinDriveV2, TwinDriveV2LaneFix
 from src.utils.dataset import TwinDriveTrainingDataset, TwinLiteNetDataset
 from src.utils.evaluation import evaluate_batches, evaluation_loader, selection_score
+from src.utils.lane_versions import LEGACY, add_lane_version, lane_root
+from src.utils.prepare_lane_masks import digest
 from src.utils.semantic_supervision import add_semantic_arguments
 from src.utils.pseudo_supervision import add_pseudo_arguments, resolve_pseudo_arguments, pseudo_suffix
 from src.utils.split_data import ROOT as DATA_ROOT
@@ -140,11 +142,10 @@ class TwinLiteLoss(nn.Module):
         self._gated(pred_lanes.squeeze(1), target_lanes, lane_valids, self.lane_overlap,
                     self.lane_overlap_weight, self.lane_focal_gamma, stats=stats, task="lane", losses=losses)
 
-        # Ego lane (BDD "direct" area): BDD frames only, since IDD has no own-lane labels
-        # (IDD frames may carry a fractional lane weight for pseudo labels, so gate on the domain explicitly)
+        # Ego supervision is independent of lane quality. The dataset marks every
+        # IDD and semantic-only ego pixel as ignored, even with pseudo lanes enabled.
         if pred_ego is not None:
-            bdd_only = (lane_valids > 0.5).float() if lane_valids is not None else None
-            self._gated(pred_ego.squeeze(1), target_ego, bdd_only, self.dice, 1.0,
+            self._gated(pred_ego.squeeze(1), target_ego, None, self.dice, 1.0,
                         stats=stats, task="ego", losses=losses)
         return losses
 
@@ -228,14 +229,16 @@ def validation_subset(dataset, limit, seed):
 
 
 def make_loaders(args, device, with_ego):
+    overlay = lane_root(DATA_ROOT, args.lane_version)
     dataset = TwinDriveTrainingDataset(
         DATA_ROOT / "train", with_ego=with_ego, semantic_weight=args.semantic_weight, seed=args.seed,
         geometric_aug=args.geometric_aug, pseudo_lanes=args.pseudo_lanes,
-        pseudo_weight=args.pseudo_weight, pseudo_dir_name=args.pseudo_dir)
+        pseudo_weight=args.pseudo_weight, pseudo_dir_name=args.pseudo_dir, bdd_lane_root=overlay)
     selected = subset(dataset, args.max_train_samples, args.seed)
     if isinstance(selected, Subset):
         dataset.filenames = [dataset.filenames[i] for i in selected.indices]
-    val = validation_subset(TwinLiteNetDataset(DATA_ROOT / "val", is_train=False, with_ego=with_ego),
+    val = validation_subset(TwinLiteNetDataset(DATA_ROOT / "val", is_train=False, with_ego=with_ego,
+                                               bdd_lane_root=overlay),
                             args.max_val_samples, args.seed)
     sampler = EpochSampler(len(dataset), args.seed)
     # Dedicated loader generators prevent worker creation from consuming model RNG.
@@ -340,7 +343,8 @@ def run_loop(args, files, model, criterion, weighting, optimizer, scheduler, sca
                 except (FloatingPointError, ValueError) as exc:
                     raise type(exc)(f"{exc} after epoch {progress.epoch}, batch {progress.batch}, "
                                     f"update {progress.updates}") from exc
-                row.update(eval_precision="fp32", val_loss=val_loss, score=score, **metrics)
+                row.update(eval_precision="fp32", lane_version=args.lane_version,
+                           val_loss=val_loss, score=score, **metrics)
                 if score > progress.best_score:
                     progress.best_score, progress.best_update = score, progress.updates
                 model.train()
@@ -370,11 +374,20 @@ def train(args):
     report = verify(pseudo=args.pseudo_dir if args.pseudo_lanes else None)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     with_ego = args.arch in ("v2", "v2lf")
-    files = RunFiles(args, provenance(report, device))
+    identity = provenance(report, device)
+    overlay = lane_root(DATA_ROOT, args.lane_version)
+    if overlay is not None:
+        identity["lane_manifest"] = digest((overlay / "manifest.json").read_bytes())
     train_loader, val_loader = make_loaders(args, device, with_ego)
+    if overlay is not None:
+        if digest((overlay / "manifest.json").read_bytes()) != identity["lane_manifest"]:
+            raise ValueError("Lane manifest changed while building loaders")
+        identity["lane_exclusions"] = sorted(train_loader.dataset.bdd_lane_exclusions)
+    files = RunFiles(args, identity)
     print(f"{args.arch} on {device} | seed {args.seed} | train {len(train_loader.dataset)} "
           f"| val {len(val_loader.dataset)} | semantic weight {args.semantic_weight} "
-          f"| pseudo weight {args.pseudo_weight if args.pseudo_lanes else 0} | run {files.root}")
+          f"| pseudo weight {args.pseudo_weight if args.pseudo_lanes else 0} "
+          f"| lanes {args.lane_version} | run {files.root}")
     model = ARCHS[args.arch]().to(device)
     if args.init_weights:
         init = torch.load(args.init_weights, map_location="cpu", weights_only=True)
@@ -403,6 +416,7 @@ def parse_args(argv=None):
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--out-dir", type=str, help="Checkpoint and log directory")
     add_semantic_arguments(parser)
+    add_lane_version(parser)
     parser.add_argument("--resume", type=str, default="", help="Path to latest_model.pth to continue a run")
     parser.add_argument("--lane-loss", choices=["dice", "tversky"], default="dice",
                         help="Overlap term of the lane loss (tversky uses alpha=0.7 on FP, beta=0.3 on FN)")
@@ -437,6 +451,8 @@ def parse_args(argv=None):
     if args.out_dir is None:
         args.out_dir = "twin/weights_baseline" if args.semantic_weight == 0 else "twin/weights"
         args.out_dir += pseudo_suffix(args)
+        if args.lane_version != LEGACY:
+            args.out_dir += "_" + args.lane_version
     return args
 
 

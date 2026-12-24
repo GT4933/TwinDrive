@@ -107,7 +107,9 @@ class YolopTests(unittest.TestCase):
             if weight is not None:
                 self.assertEqual(actual.pseudo_dir, YOLOP)
                 self.assertEqual(actual.pseudo_weight, weight)
-            self.assertTrue(any(actual.out_dir in c and "evaluate.py" in c for c in cmds))
+            evaluation, = [c for c in cmds if "twin/src/evaluate.py" in c]
+            self.assertEqual(Path(evaluation[evaluation.index("--weights") + 1]),
+                             Path(actual.out_dir) / "best_model.pth")
             destinations.add(actual.out_dir)
         self.assertEqual(len(destinations), 4)
 

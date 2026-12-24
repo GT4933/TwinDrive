@@ -12,6 +12,7 @@ torch>=2.11
 torchvision>=0.26
 opencv-python>=4.9
 numpy>=1.26
+scipy
 pillow
 tqdm
 

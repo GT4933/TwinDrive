@@ -6,11 +6,11 @@ import torch
 from torch.utils.data import Dataset, DataLoader
 from PIL import Image
 if __package__:
-    from .split_data import SEMANTIC_PREFIX, YOLOP
+    from .split_data import SEMANTIC_PREFIX, SIZE, YOLOP
     from .pseudo_supervision import resolve_pseudo_weight, yolop_exclusions
     from .semantic_supervision import DEFAULT_SEMANTIC_WEIGHT, validate_semantic_weight
 else:
-    from split_data import SEMANTIC_PREFIX, YOLOP
+    from split_data import SEMANTIC_PREFIX, SIZE, YOLOP
     from pseudo_supervision import resolve_pseudo_weight, yolop_exclusions
     from semantic_supervision import DEFAULT_SEMANTIC_WEIGHT, validate_semantic_weight
 
@@ -28,6 +28,31 @@ except ImportError:
 # Parallelism comes from DataLoader workers; OpenCV's own thread pool per worker only adds memory and contention
 cv2.setNumThreads(0)
 
+
+# LF4 review of g3_lane_v1. These BDD frames still supervise road and ego.
+LF4_LANE_EXCLUSIONS = frozenset({
+    "bdd100k_2eb775ea-4149895d.png",
+    "bdd100k_3e6c7988-fc7228c7.png",
+    "bdd100k_70645727-d7bf9a15.png",
+    "bdd100k_75cdb8c0-08de301f.png",
+    "bdd100k_94bd6fb3-313c940f.png",
+    "bdd100k_9aae6ee4-72a0a5a8.png",
+})
+
+
+def validation_transform(image_size=SIZE, *, base=False):
+    """Transform RGB images and any accompanying masks for evaluation or inference."""
+    if not ALBUMENTATIONS_AVAILABLE:
+        raise ImportError("albumentations is required for validation and inference")
+    width, height = image_size
+    mean, std = ((0, 0, 0), (1, 1, 1)) if base else ((0.485, 0.456, 0.406), (0.229, 0.224, 0.225))
+    return A.Compose([
+        A.Resize(height, width, interpolation=cv2.INTER_LINEAR),
+        A.Normalize(mean=mean, std=std),
+        ToTensorV2(),
+    ], additional_targets={"drivable": "mask", "lanes": "mask", "ego": "mask"})
+
+
 class TwinLiteNetDataset(Dataset):
     """
     Custom PyTorch Dataset for TwinLiteNet.
@@ -37,9 +62,9 @@ class TwinLiteNetDataset(Dataset):
     # Ignore value in tensors for void pixels, unsupported heads and uncertain pseudo labels.
     LANE_IGNORE = 255
 
-    def __init__(self, data_dir, image_size=(640, 360), is_train=True, transform=None,
+    def __init__(self, data_dir, image_size=SIZE, is_train=True, transform=None,
                  with_ego=False, geometric_aug=False, pseudo_lanes=False, pseudo_weight=None,
-                 pseudo_dir_name="masks_lanes_pseudo"):
+                 pseudo_dir_name="masks_lanes_pseudo", *, bdd_lane_root=None, validation_hashes=None):
         """
         Args:
             data_dir (str): Path to either 'data/processed/g3/train' or 'data/processed/g3/val'
@@ -53,8 +78,12 @@ class TwinLiteNetDataset(Dataset):
             pseudo_weight (float): per-image lane weight (YOLOP 0.25, self-training 0.5, zero disables)
             pseudo_dir_name (str): folder of pseudo labels inside data_dir (masks_lanes_pseudo = self-training,
                 masks_lanes_pseudo_yolop = YOLOP + OpenCV teacher)
+            bdd_lane_root: Optional LF2 mask root. LF4 exclusions apply to LF2 training only.
+                The default retains the original g3 labels.
+            validation_hashes: Optional g3 manifest hashes by filename for standalone scoring.
         """
         self.data_dir = data_dir
+        self.validation_hashes = validation_hashes
         self.image_size = image_size
         self.is_train = is_train
         self.with_ego = with_ego
@@ -81,6 +110,16 @@ class TwinLiteNetDataset(Dataset):
         
         # Load and align all filenames
         self.filenames = sorted([f for f in os.listdir(self.img_dir) if f.lower().endswith(('.png', '.jpg', '.jpeg'))])
+        self.bdd_lanes = {}
+        self.bdd_lane_exclusions = frozenset()
+        if bdd_lane_root is not None:
+            if __package__:
+                from .prepare_lane_masks import lane_index
+            else:
+                from prepare_lane_masks import lane_index
+            self.bdd_lanes = lane_index(data_dir, bdd_lane_root, self.filenames)
+            if is_train and os.path.basename(os.path.normpath(data_dir)) == "train":
+                self.bdd_lane_exclusions = LF4_LANE_EXCLUSIONS.intersection(self.bdd_lanes)
         
         # Fallback to default augmentations if none provided
         if transform is not None:
@@ -121,13 +160,7 @@ class TwinLiteNetDataset(Dataset):
                 A.Normalize(mean=(0.485, 0.456, 0.406), std=(0.229, 0.224, 0.225)),
                 ToTensorV2()
             ], additional_targets=targets)
-        else:
-            # Simple resizing and normalization for validation
-            return A.Compose([
-                A.Resize(height, width),
-                A.Normalize(mean=(0.485, 0.456, 0.406), std=(0.229, 0.224, 0.225)),
-                ToTensorV2()
-            ], additional_targets=targets)
+        return validation_transform(self.image_size)
 
     def __len__(self):
         return len(self.filenames)
@@ -142,12 +175,29 @@ class TwinLiteNetDataset(Dataset):
         
         # Load image as RGB (OpenCV reads BGR by default, swap channels)
         image = cv2.imread(img_path)
+        if self.validation_hashes is not None:
+            expected_hashes = self.validation_hashes[filename]
+            if image is None or hashlib.sha256(image).hexdigest() != expected_hashes[0]:
+                raise ValueError(f"Missing or altered validation image: {img_path}")
         image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
         
         # Load masks in grayscale (0 to 255)
         # Note: In case masks are saved with different extensions, look for matching filename stem
         drivable_mask = cv2.imread(drivable_path, cv2.IMREAD_GRAYSCALE)
-        lanes_mask = cv2.imread(lanes_path, cv2.IMREAD_GRAYSCALE)
+        if filename in self.bdd_lanes:
+            path, expected = self.bdd_lanes[filename]
+            lanes_mask = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
+            if (lanes_mask is None or lanes_mask.shape != SIZE[::-1] or lanes_mask.dtype != np.uint8
+                    or hashlib.sha256(lanes_mask).hexdigest() != expected):
+                raise ValueError(f"Missing or altered LF2 lane mask: {path}")
+        else:
+            lanes_mask = cv2.imread(lanes_path, cv2.IMREAD_GRAYSCALE)
+        if self.validation_hashes is not None:
+            if drivable_mask is None or hashlib.sha256(drivable_mask).hexdigest() != expected_hashes[1]:
+                raise ValueError(f"Missing or altered validation road mask: {drivable_path}")
+            if filename not in self.bdd_lanes and (
+                    lanes_mask is None or hashlib.sha256(lanes_mask).hexdigest() != expected_hashes[2]):
+                raise ValueError(f"Missing or altered g3 lane mask: {lanes_path}")
         
         semantic = filename.startswith(SEMANTIC_PREFIX)
         is_idd = filename.startswith("idd_lite_")
@@ -180,6 +230,9 @@ class TwinLiteNetDataset(Dataset):
             masks = {'drivable': drivable_mask, 'lanes': lanes_mask}
             if self.with_ego:
                 ego_mask = cv2.imread(os.path.join(self.ego_dir, filename), cv2.IMREAD_GRAYSCALE)
+                if self.validation_hashes is not None and (
+                        ego_mask is None or hashlib.sha256(ego_mask).hexdigest() != expected_hashes[3]):
+                    raise ValueError(f"Missing or altered validation ego mask: {filename}")
                 _, masks['ego'] = cv2.threshold(ego_mask, 127, 1, cv2.THRESH_BINARY)
             augmented = self.transform(image=image, **masks)
             image_tensor = augmented['image']
@@ -203,9 +256,10 @@ class TwinLiteNetDataset(Dataset):
             drivable_tensor = torch.from_numpy(drivable_mask).long()
             lanes_tensor = torch.from_numpy(lanes_mask).long()
 
+        # Apply LF4 after decoding, integrity checks and transforms, including any padding.
         # YOLOP background is unreliable once the last visible lane leaves the crop.
-        # Ignore only this view. Human-labelled BDD negatives remain valid.
-        if self.yolop_lanes and is_idd and lane_weight > 0 and not (lanes_tensor == 1).any():
+        empty_yolop = self.yolop_lanes and is_idd and lane_weight > 0 and not (lanes_tensor == 1).any()
+        if filename in self.bdd_lane_exclusions or empty_yolop:
             lanes_tensor = torch.full_like(lanes_tensor, self.LANE_IGNORE)
             lane_weight = 0.0
 

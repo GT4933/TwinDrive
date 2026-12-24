@@ -6,7 +6,7 @@ model training, hardware benchmarking, metric evaluation, and HUD telemetry infe
 Supports TwinDrive (v1, v2, v2lf) and the original base_paper TwinLiteNet model.
 
 Usage Examples:
-    # 1. Quick demo run (< 30s): verify environment, benchmark hardware, generate sample HUD frames
+    # 1. Demo run with environment checks, hardware benchmarks and sample HUD frames
     python run_pipeline.py --mode demo
 
     # 2. Evaluation run: benchmark hardware, score validation split, generate HUD predictions
@@ -33,8 +33,11 @@ for var in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
 
 
 from twin.src.utils.split_data import ROOT, YOLOP
+from twin.src.utils.checkpoints import resolve_weights
+from twin.src.utils.inference_options import add_inference_arguments, positive_samples
 from twin.src.utils.semantic_supervision import add_semantic_arguments
 from twin.src.utils.training_options import add_schedule, validate_schedule
+from twin.src.utils.lane_versions import LEGACY, add_lane_version
 from twin.src.utils.pseudo_supervision import add_pseudo_arguments, resolve_pseudo_arguments, pseudo_suffix
 
 
@@ -48,11 +51,12 @@ def print_banner(text, fill="="):
 def run_command(step_name, command, cwd=None):
     """Executes a pipeline subprocess command with timing and status monitoring."""
     print_banner(f"PIPELINE STEP: {step_name.upper()}")
-    print(f"Command : {command}")
+    display = command if isinstance(command, str) else subprocess.list2cmdline(command)
+    print(f"Command : {display}")
     print(f"Working : {cwd or os.getcwd()}")
     start_time = time.time()
 
-    process = subprocess.run(command, shell=True, cwd=cwd)
+    process = subprocess.run(command, shell=isinstance(command, str), cwd=cwd)
 
     elapsed = time.time() - start_time
     if process.returncode != 0:
@@ -105,11 +109,11 @@ def parse_args(argv=None):
         "--weights",
         type=str,
         default=None,
-        help="Path to model weights checkpoint (default: shipped v2lf checkpoint, or base_paper model for base)"
+        help="Inference/evaluation checkpoint (v2lf defaults to g3 Experiment A, v2 requires --weights)"
     )
     parser.add_argument(
         "--samples",
-        type=int,
+        type=positive_samples,
         default=15,
         help="Number of sample predictions to generate in inference (default: 15)"
     )
@@ -135,16 +139,19 @@ def parse_args(argv=None):
         action="store_true",
         help="Skip metric evaluation step"
     )
-    parser.add_argument(
-        "--use-ego",
-        action="store_true",
-        help="Render ego-lane prediction overlay on HUD (v2/v2lf only)"
-    )
-
+    add_inference_arguments(parser)
+    add_lane_version(parser, evaluation=True)
     add_semantic_arguments(parser)
     add_pseudo_arguments(parser, pipeline=True)
     args = parser.parse_args(argv)
     validate_schedule(parser, args)
+    if args.lane_version == "both" and (args.mode != "eval" or args.skip_eval):
+        parser.error("--lane-version both requires --mode eval with evaluation enabled")
+    if args.lane_version != LEGACY and (args.mode == "demo" or
+            (args.mode == "eval" and args.skip_eval) or (args.mode in ("train", "full") and args.arch == "base")):
+        parser.error("This mode cannot use the requested lane version")
+    if args.eval_json is not None and (args.mode == "demo" or args.skip_eval):
+        parser.error("--eval-json requires evaluation")
     if args.run_name is not None and not re.fullmatch(r"[a-zA-Z0-9_-]+", args.run_name):
         parser.error("--run-name accepts letters, digits, underscores and hyphens")
     if (args.max_updates or args.run_name) and (args.arch == "base" or args.mode not in ("train", "full")):
@@ -160,21 +167,14 @@ def main():
     py = f'"{sys.executable}"'
     pipeline_start = time.time()
 
-    # Assign smart default weights if not supplied
-    if args.weights is None:
-        if args.arch == "base":
-            for candidate in ("base_paper/test_/model_2.pth", "base_paper/test_/checkpoint.pth.tar"):
-                if os.path.exists(candidate):
-                    args.weights = candidate
-                    break
-            if args.weights is None:
-                args.weights = "base_paper/test_/model_2.pth"
-        else:
-            args.weights = "twin/weights_v2lf_yolop_10ep/best_model.pth"
+    # Training modes select their own output checkpoint after the trainer returns.
+    if args.mode in ("demo", "eval"):
+        args.weights = str(resolve_weights(args.arch, args.weights))
 
     print_banner(f"STARTING TWINDRIVE PIPELINE [MODE: {args.mode.upper()}]")
     print(f"Target Architecture : {args.arch}")
-    print(f"Using Weights       : {args.weights}")
+    if args.mode in ("demo", "eval"):
+        print(f"Using Weights       : {args.weights}")
     print(f"Python Environment  : {sys.executable}")
 
     # -------------------------------------------------------------
@@ -216,6 +216,8 @@ def main():
             if args.semantic_weight == 0:
                 out_weights_dir += "_baseline"
             out_weights_dir += pseudo_suffix(args)
+            if args.lane_version != LEGACY:
+                out_weights_dir += "_" + args.lane_version
             if args.run_name:
                 out_weights_dir += "_" + args.run_name
             train_cmd = [
@@ -225,6 +227,7 @@ def main():
                 f"--batch-size {args.batch_size}",
                 f"--workers {args.workers}",
                 f"--semantic-weight {args.semantic_weight}",
+                f"--lane-version {args.lane_version}",
                 "--geometric-aug",
                 "--lane-loss tversky",
                 "--tversky-alpha 0.9",
@@ -250,38 +253,27 @@ def main():
         run_command("5a. Hardware Benchmark & TFLOPS", f"{py} twin/src/benchmark.py")
 
         if args.mode in ("eval", "train", "full") and not args.skip_eval:
-            eval_cmd = (f"{py} twin/src/evaluate.py --arch {args.arch} --weights {args.weights} "
-                        f"--workers {args.workers} --batch-size {args.batch_size}")
+            eval_cmd = [sys.executable, "twin/src/evaluate.py", "--arch", args.arch, "--weights", args.weights,
+                        "--workers", str(args.workers), "--batch-size", str(args.batch_size),
+                        "--lane-version", args.lane_version]
+            if args.eval_json is not None:
+                eval_cmd.extend(["--eval-json", str(args.eval_json)])
             run_command("5b. Full Metric Evaluation", eval_cmd)
 
-    # -------------------------------------------------------------
-    # Step 6: Real-Time Inference & HUD Rendering
-    # -------------------------------------------------------------
-    if args.video:
+    # Step 6: Keep paths intact, including explicit checkpoint names containing spaces.
+    infer_cmd = [sys.executable, "twin/src/infer.py", "--arch", args.arch, "--weights", args.weights,
+                 "--road-thresh", str(args.road_thresh), "--lane-thresh", str(args.lane_thresh),
+                 "--ego-thresh", str(args.ego_thresh), "--resize-mode", args.resize_mode]
+    if args.video is not None:
         video_out = os.path.join(args.output_dir, "annotated_hud_video.mp4")
-        infer_cmd = [
-            f"{py} twin/src/infer.py",
-            f"--arch {args.arch}",
-            f"--weights {args.weights}",
-            f"--video {args.video}",
-            f"--output {video_out}",
-            "--smooth 0.4"
-        ]
-        if args.use_ego:
-            infer_cmd.append("--use-ego")
-        run_command("6. Video ADAS HUD Inference", " ".join(infer_cmd))
+        infer_cmd.extend(["--video", args.video, "--output", video_out, "--smooth", str(args.smooth)])
+        step = "6. Video ADAS HUD Inference"
     else:
-        infer_cmd = [
-            f"{py} twin/src/infer.py",
-            f"--arch {args.arch}",
-            f"--weights {args.weights}",
-            f"--samples {args.samples}",
-            "--random",
-            f"--output {args.output_dir}"
-        ]
-        if args.use_ego:
-            infer_cmd.append("--use-ego")
-        run_command("6. Batch Image ADAS HUD Inference", " ".join(infer_cmd))
+        infer_cmd.extend(["--samples", str(args.samples), "--random", "--output", args.output_dir])
+        step = "6. Batch Image ADAS HUD Inference"
+    if args.use_ego:
+        infer_cmd.append("--use-ego")
+    run_command(step, infer_cmd)
 
     # -------------------------------------------------------------
     # Complete

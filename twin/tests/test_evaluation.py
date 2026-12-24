@@ -140,5 +140,5 @@ class EvaluationTests(unittest.TestCase):
                 patch.object(run_pipeline, "run_command") as commands, contextlib.redirect_stdout(io.StringIO()):
             run_pipeline.main()
         evaluation, = [call.args[1] for call in commands.call_args_list if "twin/src/evaluate.py" in call.args[1]]
-        self.assertIn("--batch-size 3", evaluation)
-        self.assertIn("--workers 0", evaluation)
+        self.assertEqual(evaluation[evaluation.index("--batch-size") + 1], "3")
+        self.assertEqual(evaluation[evaluation.index("--workers") + 1], "0")

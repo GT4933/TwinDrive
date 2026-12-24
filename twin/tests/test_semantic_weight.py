@@ -30,8 +30,9 @@ class SemanticWeightTests(unittest.TestCase):
             cmd, = [c.args[1] for c in commands.call_args_list if "twin/src/train.py" in c.args[1]]
             forwarded = parse_args(shlex.split(cmd.split("twin/src/train.py", 1)[1]))
             self.assertEqual(forwarded.semantic_weight, expected)
-            self.assertTrue(any(forwarded.out_dir in c.args[1] and "evaluate.py" in c.args[1]
-                                for c in commands.call_args_list))
+            evaluation, = [c.args[1] for c in commands.call_args_list if "twin/src/evaluate.py" in c.args[1]]
+            self.assertEqual(Path(evaluation[evaluation.index("--weights") + 1]),
+                             Path(forwarded.out_dir) / "best_model.pth")
             destinations.append(forwarded.out_dir)
         self.assertNotEqual(destinations[0], destinations[1])
 

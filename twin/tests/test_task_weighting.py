@@ -37,6 +37,7 @@ class TaskWeightingTests(unittest.TestCase):
             (dict(lane=.25), {"drivable", "lane"}),
             (dict(lane=.25, void_lane=True), {"drivable"}),
             (dict(lane=1., ego=True), set(TASKS)),
+            (dict(lane=0., void_lane=True, ego=True), {"drivable", "ego"}),
             (dict(lane=1., ego=True, void_lane=True, road=False), {"ego"}),
             (dict(lane=1., road_weight=0.), {"lane"}),
             (dict(road=False, void_lane=True), set()),
@@ -61,6 +62,28 @@ class TaskWeightingTests(unittest.TestCase):
                     else:
                         self.assertIsNone(s.grad)
                         self.assertTrue(x.grad is None or not x.grad.any())
+
+    def test_lf4_exclusion_does_not_dilute_lane_loss_or_disable_ego(self):
+        # Excluded BDD, retained BDD negative and IDD pseudo-label.
+        target = torch.tensor([[[0, 1]], [[1, 0]], [[0, 1]]])
+        lane = torch.tensor([[[255, 255]], [[0, 0]], [[0, 1]]])
+        ego = target.clone()
+        ego[2] = 255
+        weights = torch.tensor([0., 1., .25])
+        logits = torch.zeros(3, 1, 1, 2)
+        stats = tr.LossTotals()
+        stats.set_domains(torch.tensor([0, 0, 1]))
+        criterion = tr.TwinLiteLoss(lane_loss="tversky", lane_focal_gamma=2.)
+        losses = criterion(logits, logits, target, lane, weights, logits, ego, stats=stats)
+        retained = criterion(logits[1:], logits[1:], target[1:], lane[1:], weights[1:])
+        torch.testing.assert_close(losses["lane"], retained["lane"])
+        self.assertEqual(losses.weight_sums["lane"].item(), 1.25)
+        report = stats.report(tr.TaskWeighting(TASKS), "train")
+        self.assertEqual(report["train_bdd_lane_images"], 1)
+        self.assertEqual(report["train_bdd_lane_pixels"], 2)
+        self.assertEqual(report["train_bdd_ego_images"], 2)
+        self.assertEqual(report["train_idd_ego_images"], 0)
+        self.assertEqual(report["train_drivable_images"], 3)
 
     def test_zero_loss_is_still_supervised_and_absent_extreme_is_safe(self):
         weighting = learned(2)

@@ -7,7 +7,7 @@ TwinDrive builds on [TwinLiteNet](https://github.com/chequanghuy/TwinLiteNet). T
 From one dashcam frame, the model predicts:
 - **drivable area:** road the car can drive on;
 - **lane lines:** painted markings and kerbs, as BDD100K labels them;
-- **ego lane** (v2 models): the lane the car is currently in.
+- **ego region** (v2 models) estimates the directly drivable area, including on roads without visible lane markings.
 
 A post-processing step fits the lane boundaries and estimates the car's lateral offset for a HUD.
 
@@ -61,13 +61,15 @@ TwinDrive/
 ├── base_paper/                  TwinLiteNet re-implementation (baseline), runs from inside this folder
 ├── twin/
 │   ├── requirements.txt
-│   ├── weights_v2lf_yolop_10ep/ shipped best checkpoint (best_model.pth) + train_log.csv
+│   ├── weights_v2lf_run_baseline_A_seed42/ selected g3 checkpoint (local experiment artifacts)
+│   ├── weights_v2lf_yolop_10ep/ historical v2lf checkpoint
 │   └── src/
 │       ├── models/
 │       │   ├── twindrive_v1.py      TwinDrive v1 (stride 16, single x16 upsample)        --arch v1 / twin
 │       │   └── twindrive_v2.py      TwinDrive v2 (stride 8, skip decoders, HFF, coordinate
 │       │                            attention, ego head) and v2lf (full-res lane head) --arch v2 / v2lf
 │       ├── utils/
+│       │   ├── checkpoints.py       shared inference and evaluation checkpoint selection
 │       │   ├── prepare_data.py      raw BDD100K + IDD-Lite -> data/processed/g3 (640x360, 0/255 masks)
 │       │   ├── make_ego_masks.py    compatibility command to rebuild all aligned masks
 │       │   ├── make_yolop_lanes.py  IDD lane pseudo-labels from YOLOP + OpenCV paint detection
@@ -113,14 +115,14 @@ python setup.py
 
 ## 2. Automated Pipeline Quickstart (`run_pipeline.py`)
 
-You can run the entire workflow end-to-end with a single command:
+Run from the project root. Demo and evaluation default to the selected **Experiment A** checkpoint at `twin/weights_v2lf_run_baseline_A_seed42/best_model.pth`. This is a local run artifact. If it is missing, supply a compatible checkpoint explicitly with `--weights`. The loader reports the path, architecture, run ID and update when available. Training modes use their own run's weights for subsequent scoring and previews.
 
 ```bash
-# 1. Quick demo run (< 30s): verify environment, benchmark hardware, generate sample HUD frames
+# 1. Demo run with environment checks, hardware benchmarks and sample HUD frames
 python run_pipeline.py --mode demo
 
 # 2. Evaluation run: benchmark hardware, score the local validation split, generate predictions
-python run_pipeline.py --mode eval
+python run_pipeline.py --mode eval --workers 0
 
 # 3. Start the g3 human-only baseline (Experiment A)
 python run_pipeline.py --mode train --arch v2lf --no-semantic --no-pseudo-lanes --batch-size 8 --workers 0 --seed 42 --max-updates 5480 --val-every-updates 548 --run-name A_seed42 --output-dir twin/outputs/g3_A_seed42
@@ -140,7 +142,7 @@ Datasets aren't in git. Put them here:
 | `datasets/100k/{train,val}/*.jpg` | BDD100K images (70,000 / 10,000) | BDD100K |
 | `datasets/bdd_seg_gt/{train,val}/*.png` | BDD drivable masks | TwinLiteNet's preprocessed labels |
 | `datasets/bdd_lane_gt/{train,val}/*.png` | BDD lane masks | TwinLiteNet's preprocessed labels |
-| `data/raw/bdd100k_drivable_maps/labels/{train,val}/*_drivable_id.png` | BDD official drivable maps (1 = own lane, 2 = other lanes); used for the ego lane | BDD100K |
+| `data/raw/bdd100k_drivable_maps/labels/{train,val}/*_drivable_id.png` | BDD official drivable maps (1 = directly drivable, 2 = alternatively drivable) used for the ego region | BDD100K |
 | `data/raw/bdd100k_images_10k/10k/{train,val}/*.jpg` | Local 10K image pool | BDD100K |
 | `data/raw/bdd100k_seg_maps/labels/{train,val}/*_train_id.png` | Optional semantic road supervision. Both splits use the same suffix. | [BDD100K label definitions](https://github.com/bdd100k/bdd100k/blob/master/bdd100k/label/label.py) |
 | `data/raw/idd20k_lite/{leftImg8bit,gtFine}/{train,val}/...` | IDD-Lite images and labels | IDD |
@@ -163,7 +165,26 @@ python twin/src/utils/check_processed.py --against-raw
 * The builder and verifier use [the g3 review list](twin/src/utils/semantic_exclude_train.txt) for semantic-only training frames. It contains one exact processed filename per line. The 30 excluded frames keep their group and duplicate reservations. Their raw files remain available, and their status in `g3/semantic_audit.json` is `review_excluded`. Re-running the exploratory audit under `outputs/` cannot change this list.
 * The local training set has 7,914 images (2,976 full BDD, 3,535 semantic BDD, 1,403 IDD). Primary validation has 658 images (454 full BDD, 204 IDD). Semantic validation has 941 images. Of the 8,000 labeled BDD images, 57 have group conflicts, six have incompatible dimensions, one is a duplicate and 30 are excluded after review. This evaluation population differs from the published 10,204-image results above. Avoid resuming or selecting a model using the previous contaminated validation scores.
 
-Optional migration of existing YOLOP masks instead of an ordinary build:
+### Optional LF2 lane masks
+
+[Generate or verify the separate LF2 masks](docs/g3_lane_masks_lf2.md) from the original
+BDD per-image JSONs. Both splits use two-pixel boundary strokes at 640 × 360.
+The original g3 targets remain the default. To check an existing LF2 build, run
+`python -B twin/src/utils/prepare_lane_masks.py --verify`.
+
+With LF2 and its original JSONs available, run `python -B twin/src/diagnose_lanes.py`
+to [compare Experiment A with both sets of validation labels](docs/g3_lane_lf5.md).
+This reports strict scores, spatial tolerance, path coverage and threshold sensitivity
+under `outputs/lf5_lane_diagnostics/`. Checkpoint selection and inference defaults stay unchanged.
+
+For [versioned evaluation](docs/g3_lane_lf6.md) without the raw JSONs, run
+`python -B twin/src/evaluate.py --arch v2lf --workers 0 --lane-version both`.
+This scores the same predictions against `g3` and `g3_lane_v1` in one pass.
+Use `--eval-json outputs/lf6_lane_evaluation/experiment_A.json` to save the comparison.
+Future TwinDrive runs can opt into `--lane-version g3_lane_v1` for both training and
+checkpoint selection. Omitting the flag preserves the original g3 protocol.
+
+### Optional migration of existing YOLOP masks instead of an ordinary build
 
 ```bash
 python twin/src/utils/prepare_data.py --reuse-yolop-from data/processed/train
@@ -193,36 +214,76 @@ This writes `data/processed/g3/train/masks_lanes_pseudo_yolop/`. Preserve the re
 
 ### Images
 ```bash
-python twin/src/infer.py --weights twin/weights_v2lf_yolop_10ep/best_model.pth --source path/to/images --samples 20 --output twin/outputs/demo
+python twin/src/infer.py --source path/to/images --samples 20 --output twin/outputs/demo
 ```
-- `--source` can be a folder or a single image.
+- `--source` can be a folder of PNG or JPEG files or a single image. Use a separate output directory for a folder and a positive sample count. Missing inputs, empty selections, unreadable images and failed writes stop the command with an error. Each completed image is saved independently.
 - Add `--random --bdd-only` to sample from the validation set.
-- Add `--use-ego` to also draw the own-lane prediction and use it as the trajectory fallback.
+- Add `--use-ego` to draw the predicted ego region inside the road and consider it for trajectory fallback.
 
 ### Video
 ```bash
-python twin/src/infer.py --weights twin/weights_v2lf_yolop_10ep/best_model.pth --video path/to/clip.mp4 --output twin/outputs/demo/hud.mp4
+python twin/src/infer.py --video path/to/clip.mp4 --output twin/outputs/demo/hud.mp4
 ```
-`--smooth 0.4` (the default) smooths the lane offset across frames; `0` turns smoothing off.
+Both entry points accept `--smooth` from 0 to 1 for video. The default gives the newest frame a weight of 0.4. Set it to 0 to disable smoothing.
+
+Video inference requires a readable file with a positive, finite frame rate and fixed, even dimensions. The MP4 encoder can silently crop an odd row or column, so the pipeline rejects odd dimensions. Choose a different destination from the input. The output uses the reported frame rate and has no audio. Inference checks the decoded count against a positive source frame count when available. It then reads the entire temporary MP4 back to check frame count, dimensions and frame rate before replacing the destination. This verification adds time outside the reported model latency.
+
+### Frame geometry and missing detections
+
+Both entry points default to `--resize-mode letterbox`. A 16:9 frame follows the same direct resize as validation. Other aspect ratios fit inside 640 × 360 with centered padding. Use `--resize-mode stretch` for the previous direct resize on all inputs. This option applies only to inference.
+
+- `predict()` returns model-resolution arrays. Padded probabilities and masks are zero. `prediction.geometry` records the source and content sizes as (width, height) and the padding as (left, top, right, bottom). Use `prediction.geometry.source_mask(prediction.road_mask)` to remove padding and resize a binary mask with nearest-neighbor interpolation.
+- The trajectory engine fits only the unpadded content. `process_image()` draws on the original frame. Returned boundary points, `camera_center_x`, `lane_center_x` and `ref_y` use **source pixels**. The dictionary includes `coordinate_space="source"`, `source_size` and `geometry`. Both HUD markers sit on the measurement row. The centimeter estimate remains uncalibrated.
+- Fitted lane boundaries take priority. When none qualify, the engine checks the optional ego region, then independently checks the road. Each must have a sufficiently large connected region, continuous coverage near the camera center, plausible width and a supported target. The [EF1–EF6 report](docs/g3_ego_fallback_changes.md) describes the checks and their trade-offs.
+- `DRIVABLE_AREA_ONLY` means road pixels are visible but neither region qualifies for guidance. `NO_DETECTION` means no road or usable lane was detected. In both modes the HUD keeps the segmentation overlay, hides the guidance markers and displays an unavailable offset. Direction is `UNKNOWN` and `lane_center_x`, `ref_y` and `offset_cm` are `None`. The `fallback_rejections` dictionary records reasons for rejected candidates. Smoothing resets on abstention or a mode change.
+
+### Inference thresholds and ego masks
+
+Both `twin/src/infer.py` and `run_pipeline.py` accept `--road-thresh`, `--lane-thresh` and `--ego-thresh` for images and video. Each takes a finite value from 0 to 1 inclusive. A pixel is foreground when its probability is **strictly greater** than its threshold. Keep all three at **0.50** to reproduce Experiment A. The wrapper passes these settings only to inference. Evaluation still scores the raw predictions at the reference threshold. Trajectory fitting separately requires a mean lane probability of at least 0.70 for a fitted line.
+
+```powershell
+python twin/src/infer.py --samples 5 --road-thresh 0.50 --lane-thresh 0.50 --ego-thresh 0.50 --use-ego
+```
+
+For analysis, call `ADASInferencePipeline.predict(bgr_image)`. It returns a `SegmentationPrediction` without drawing the HUD or updating video smoothing. The arrays have shape (360, 640) in model coordinates.
+
+| Fields | Meaning |
+|---|---|
+| `road_prob`, `lane_prob`, `ego_prob` | FP32 foreground probabilities |
+| `road_mask`, `lane_mask`, `raw_ego_mask` | Independent binary masks (uint8) |
+| `constrained_ego_mask` | Intersection of `raw_ego_mask` and `road_mask` |
+| `fps` | Model-only frame rate |
+
+The v2 and v2lf models expose both ego masks even with `--use-ego` off. The flag controls whether the HUD and trajectory fallback receive the constrained mask. The v1 and base models return `None` for all ego fields. The existing `process_image(bgr_image)` call still returns `(hud_frame, trajectory_data, fps)`.
+
+On Experiment A's 454 BDD validation images, 0.50 yielded the highest lane IoU (14.2541%) among the seven thresholds checked (0.30, 0.40, 0.45, 0.50, 0.55, 0.60 and 0.70). At the defaults, intersecting the ego prediction with the road removed 104,255 false positives and 65,749 true positives across 451 images. This raised ego precision from 80.0751% to 80.6309% and lowered recall from 82.3434% to 81.8165%. Use the raw ego mask for comparisons with the saved checkpoint metrics.
 
 ### HUD legend
 | Colour | Meaning |
 |---|---|
 | Green | drivable area |
 | Red | lane pixels (painted lines and kerbs) |
-| Blue-green tint (`--use-ego`) | own lane |
+| Blue-green tint (`--use-ego`) | predicted ego lane inside the predicted road |
 | Cyan curves | fitted lane boundaries, drawn only when confident |
 | Red / green dots + yellow line | car centre, estimated lane centre and the offset between them |
 
-The architecture is read from the checkpoint automatically.
+Direct inference uses Experiment A by default. With explicit weights, `--arch auto` reads the checkpoint metadata or recognizes the decoder keys of older state dictionaries. The wrapper defaults to `--arch v2lf`. Specify the matching architecture for other models. Explicit architecture mismatches fail before the first forward pass. The v1 default is `twin/weights/best_model.pth`. For v2, supply `--weights`.
+
+To run the historical v2lf model explicitly, use
+
+```powershell
+python twin/src/infer.py --weights twin/weights_v2lf_yolop_10ep/best_model.pth --samples 10
+```
 
 ### Score a checkpoint
 ```bash
-python twin/src/evaluate.py --arch v2lf --weights twin/weights_v2lf_yolop_10ep/best_model.pth --batch-size 8 --workers 0
+python twin/src/evaluate.py --arch v2lf --batch-size 8 --workers 0
 ```
 `--arch` takes `v1` (or `twin`), `v2`, `v2lf` or `base`.
 
-TwinDrive validation and standalone evaluation use the same 640 × 360 RGB resize, ImageNet normalization, FP32 forward pass and strict probability threshold of 0.5. CUDA training retains AMP. Use the same batch size for checkpoint comparisons. The pipeline forwards it to the evaluator. The base-paper model keeps its own input scaling and two-class argmax.
+TwinDrive validation, standalone evaluation and inference on the 16:9 reference images share the 640 × 360 RGB resize, ImageNet normalization and strict FP32 execution with autocast and CUDA TF32 disabled. Non-finite logits raise an error before thresholding. The default mask rule is probability strictly above 0.5. Evaluation scores the raw ego head. The optional HUD ego mask remains constrained to the predicted road. CUDA training retains AMP. Use the same batch size for checkpoint comparisons. The pipeline forwards it to the evaluator. The base-paper model keeps its own input scaling and two-class evaluation rule.
+
+**Experiment A parity check, 22 December 2026.** On the RTX 2050, single-frame inference and batch-eight evaluation produced identical input tensors, raw head probabilities and binary masks across all 658 primary validation images. All 15 metrics and the selection score matched the [saved reference](docs/g3_experiment_A_results.md) exactly. This comparison covers segmentation before HUD post-processing. The [inference tests](twin/tests/test_inference.py) cover checkpoint selection, overrides, preprocessing, precision and invalid logits without requiring trained weights.
 
 The evaluator returns a metric dictionary and prints the results. The trainer records the same metrics in checkpoint metadata and `train_log.csv` at validation, with `eval_precision=fp32` in the CSV. Each metric uses confusion counts over all labelled pixels in its domain. Void pixels are excluded.
 
@@ -234,6 +295,17 @@ The evaluator returns a metric dictionary and prints the results. The trainer re
 | BDD ego lane (v2 and v2lf) | `bdd_ego_{miou,iou}` |
 
 IoU, precision and recall refer to the foreground. mIoU averages background and foreground IoU. The checkpoint score remains the mean of BDD drivable mIoU and BDD lane IoU. To score the semantic holdout separately, append `--data-dir data/processed/g3/val_semantic`. This reports semantic road metrics only and cannot select a checkpoint.
+
+### Reproduce the inference checks
+
+Run from `project/` in the project environment. The first command runs the regular tests with local fixtures. The second runs the [I7 integration tests](twin/tests/inference_regression.py) with the original Experiment A checkpoint and g3 validation split.
+
+```powershell
+python -B -m unittest discover -s twin/tests
+python -B -m unittest -v twin.tests.inference_regression
+```
+
+The second command checks the checkpoint and manifest hashes before inference. It expects the reference CUDA environment for exact numeric comparisons, exercises CPU inference separately and runs the full `demo` wrapper including its benchmark. Generated test media go into temporary directories. See the [I7 results and limitations](docs/g3_inference_regression.md).
 
 ### Size, GFLOPs, and speed of every architecture
 ```bash

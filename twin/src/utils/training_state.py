@@ -102,7 +102,7 @@ class Progress:
 
 def check_resume_options(saved_args, args):
     # Preserve the historical option defaults for inspecting older recipes.
-    defaults = {"arch": "v1", "semantic_weight": 1., "pseudo_lanes": False,
+    defaults = {"arch": "v1", "semantic_weight": 1., "pseudo_lanes": False, "lane_version": "g3",
                 "pseudo_dir": "masks_lanes_pseudo", "pseudo_weight": .5}
     for key, current in vars(args).items():
         if key in ("out_dir", "resume", "init_weights", "yolop_review"):
@@ -173,9 +173,11 @@ class RunFiles:
         state = torch.load(self.latest, map_location="cpu", weights_only=True)
         if state.get("run_id") != self.run_id or state.get("identity") != self.identity:
             raise ValueError("Run, dataset fingerprints or runtime versions differ from checkpoint")
-        if set(state["args"]) != set(vars(args)):
+        # A–D predate the selector. They always used g3, never the LF2 overlay.
+        recipe = {"lane_version": "g3", **state["args"]}
+        if set(recipe) != set(vars(args)):
             raise ValueError("Incomplete or incompatible checkpoint recipe")
-        check_resume_options(state["args"], args)
+        check_resume_options(recipe, args)
         if args.task_weighting == "uncertainty" and "log_vars" in state["weighting_state_dict"]:
             raise ValueError("Legacy uncertainty checkpoint uses shared optimizer state. "
                              "Start a fresh run or use --init-weights for the model weights.")
