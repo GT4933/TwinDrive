@@ -104,7 +104,7 @@ class ADASInferencePipeline:
     def __init__(self, weights_path=None, device=None, lane_thresh=DEFAULT_THRESHOLD, ema_alpha=0.0,
                  use_ego=None, arch="auto", *, road_thresh=DEFAULT_THRESHOLD, ego_thresh=DEFAULT_THRESHOLD,
                  resize_mode=DEFAULT_RESIZE, fallback_policy=None, temporal=None, camera_geometry=None,
-                 warmup=10, metadata=None):
+                 warmup=10, metadata=None, legacy_v3=False):
         if resize_mode not in RESIZE_MODES:
             raise ValueError(f"Unknown resize mode {resize_mode!r}")
         ema_alpha = validate_smoothing(ema_alpha)
@@ -133,7 +133,7 @@ class ADASInferencePipeline:
         self._sync()
         self.trajectory_engine = TrajectoryEngine(image_shape=SIZE, ema_alpha=ema_alpha,
                                                   fallback_policy=fallback_policy, temporal=temporal,
-                                                  camera_geometry=camera_geometry)
+                                                  camera_geometry=camera_geometry, legacy_v3=legacy_v3)
         self.hud_visualizer = HUDVisualizer()
 
     def _sync(self):
@@ -198,7 +198,7 @@ class ADASInferencePipeline:
         if geometry.content_size != (engine.W, engine.H):
             self.trajectory_engine = TrajectoryEngine(image_shape=geometry.content_size, ema_alpha=engine.ema_alpha,
                                                       fallback_policy=engine.fallback_policy, temporal=engine.temporal,
-                                                      camera_geometry=engine.camera_geometry)
+                                                      camera_geometry=engine.camera_geometry, legacy_v3=engine.legacy_v3)
         ego_mask = prediction.constrained_ego_mask if self.use_ego else None
         if self.profile:
             self.profile.observe(self.trajectory_engine)

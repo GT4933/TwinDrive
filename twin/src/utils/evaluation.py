@@ -82,13 +82,15 @@ def selection_score(metrics):
 
 
 def evaluate_batches(model, loader, device, *, criterion=None, weighting=None, threshold=0.5,
-                     to_binary=twin_binary, description=None, lane_report=None):
+                     to_binary=twin_binary, description=None, lane_report=None, semantic_report=None):
     """Return optional global validation loss and split-wide metrics from a single pass."""
     if not 0 <= threshold <= 1:
         raise ValueError("Evaluation threshold must be in [0, 1]")
     if (criterion is None) != (weighting is None):
         raise ValueError("Supply both criterion and weighting to report validation losses")
     semantic = _semantic_split(loader)
+    if semantic_report is not None and (not semantic or lane_report is not None):
+        raise ValueError("Semantic reporting requires a separate named semantic loader")
     if semantic and criterion is not None:
         raise ValueError("The semantic holdout cannot be used for checkpoint selection")
     stats = LossTotals() if criterion is not None else None
@@ -98,7 +100,7 @@ def evaluate_batches(model, loader, device, *, criterion=None, weighting=None, t
     seen = 0
     with fp32_evaluation(device):
         for index, batch in enumerate(batches, 1):
-            if lane_report is not None:
+            if lane_report is not None or semantic_report is not None:
                 batch, names = batch
             images = batch[0].to(device, dtype=torch.float32, non_blocking=True)
             road, lanes, valid = (t.to(device, non_blocking=True) for t in batch[1:4])
@@ -109,6 +111,8 @@ def evaluate_batches(model, loader, device, *, criterion=None, weighting=None, t
             pred = to_binary(outputs[0], threshold)
             if semantic:
                 bdd.update(pred, road)
+                if semantic_report is not None:
+                    semantic_report.update(names, pred.cpu().numpy(), batch[1].numpy())
                 continue
 
             is_bdd = valid > 0.5

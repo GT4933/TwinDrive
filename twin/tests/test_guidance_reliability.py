@@ -24,7 +24,7 @@ class ReliabilityTests(unittest.TestCase):
         left[210:340, 140:340] = 1
         right = np.fliplr(left).copy()
         self.engine.process_frame(left, self.blank)
-        for mask in (right, left, right):
+        for mask in (right, left, right, right):
             self.check_hidden(self.engine.process_frame(mask, self.blank), "pending_transition")
         self.assertEqual(self.engine.process_frame(right, self.blank)["direction"], "RIGHT")
 
@@ -50,9 +50,10 @@ class ReliabilityTests(unittest.TestCase):
         road = self.blank.copy()
         road[220:340, 240:440] = 1
         self.check_hidden(engine.process_frame(road, self.blank), "pending_transition")
+        self.check_hidden(engine.process_frame(road, self.blank), "pending_transition")
         self.assertEqual(engine.process_frame(road, self.blank)["direction"], "RIGHT")
 
-    def test_reset_and_missing_road_forget_history(self):
+    def test_reset_forgets_direction_but_short_blank_restarts_confirmation(self):
         for clear in ("reset", "blank"):
             masks = []
             for x in (130,300):
@@ -68,6 +69,8 @@ class ReliabilityTests(unittest.TestCase):
             else:
                 data = self.engine.process_frame(self.blank, self.blank)
                 self.assertEqual(data["mode"], "NO_DETECTION")
+                for _ in range(2):
+                    self.check_hidden(self.engine.process_frame(masks[1], self.blank), "pending_transition")
             self.assertEqual(self.engine.process_frame(masks[1], self.blank)["direction"], "RIGHT")
 
     def test_independent_images_have_no_history(self):

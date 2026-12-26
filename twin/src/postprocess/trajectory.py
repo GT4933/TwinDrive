@@ -14,7 +14,8 @@ class TrajectoryEngine:
         return supported_corridor(road, x, y, center_x=self.cam_center_x)
 
     def __init__(self, image_shape=(640, 360), ema_alpha=0.0, *, fallback_policy=None, temporal=None,
-                 camera_geometry=None):
+                 camera_geometry=None, legacy_v3=False):
+        self.legacy_v3 = legacy_v3
         self.fallback_policy = fallback_policy if fallback_policy is not None else FallbackPolicy()
         self.W, self.H = image_shape[0], image_shape[1]
         self.camera_geometry = CameraGeometry() if camera_geometry is None else camera_geometry
@@ -35,7 +36,8 @@ class TrajectoryEngine:
         """Forget smoothing state (call between unrelated images or video clips)."""
         self._ema_offset = None
         self._ema_mode = None
-        self._transition = TransitionGuard()
+        self._transition = TransitionGuard(legacy=self.legacy_v3)
+        self._lane_candidate = None
         self._width_track = None
 
     # A fitted boundary is only used (and drawn) when the model is confident about the line's pixels and the
@@ -59,6 +61,8 @@ class TrajectoryEngine:
             "mode": "NO_DETECTION",
             "fallback_rejections": {},
             "guidance_rejection": None,
+            "lane_deferred": False,
+            "ema_blocked": False,
             "width_source": None,
             "width_ratio": None,
             "left_x": None, "left_y": None,
@@ -75,6 +79,7 @@ class TrajectoryEngine:
             self._width_track["age"] += 1
             if self._width_track["age"] > 5:
                 self._width_track = None
+        prior_lane, self._lane_candidate = self._lane_candidate, None
         fits = self._boundaries(lane_mask, lane_prob)
 
         target, reason = self._lane_target(fits, drivable_mask)
@@ -99,6 +104,18 @@ class TrajectoryEngine:
             return self._withhold(traj_data, veto)
         if self._conflicting_region(drivable_mask, ego_mask, center, row):
             return self._withhold(traj_data, "corridor_conflict")
+        if (self.temporal and not self.legacy_v3 and ego_mask is not None
+                and self._ema_mode == "EGO_LANE_FALLBACK"):
+            # Confirm promotion only while the incumbent is independently
+            # supported on this frame. Never synthesize missing boundaries.
+            offset = (center - self.cam_center_x) / self._perspective_scale(row) / self.half_lane_px_bottom
+            sides = frozenset(fits)
+            if prior_lane is None or prior_lane[0] != sides or abs(prior_lane[1] - offset) > .25:
+                fresh, _ = self._region_target(drivable_mask, (ego_mask > 0) & (drivable_mask > 0))
+                if fresh is not None:
+                    self._lane_candidate = (sides, offset)
+                    traj_data.update(lane_deferred=True, width_source=None, width_ratio=None)
+                    return self._region_result(traj_data, "EGO_LANE_FALLBACK", fresh)
         traj_data.update(mode="LANE_GUIDANCE", lane_center_x=center, ref_y=float(row))
         for side, (poly, lo, hi, _) in fits.items():
             ys = np.linspace(lo, hi, num=20).astype(np.int32)
@@ -218,15 +235,18 @@ class TrajectoryEngine:
 
     def _withhold(self, data, reason, *, pending=False):
         """No stale telemetry, fitted edges or alternative fallback after a veto."""
-        if pending:
+        self._lane_candidate = None
+        if pending or (self.temporal and not self.legacy_v3 and reason != "corridor_conflict"):
             self._ema_offset = self._ema_mode = None
             self._width_track = None
+            if not pending:
+                self._transition.miss()
         else:
             self.reset()
             if self.temporal and reason == "corridor_conflict":
-                self._transition = TransitionGuard(after_conflict=True)
+                self._transition = TransitionGuard(after_conflict=True, legacy=self.legacy_v3)
         data.update(mode="DRIVABLE_AREA_ONLY", direction="UNKNOWN", guidance_rejection=reason,
-                    offset_cm=None, ref_y=None, lane_center_x=None,
+                    offset_cm=None, ref_y=None, lane_center_x=None, width_source=None, width_ratio=None,
                     left_x=None, left_y=None, right_x=None, right_y=None)
         return data
 
@@ -486,8 +506,12 @@ class TrajectoryEngine:
                     and abs(blended) <= self.MAX_OFFSET_HALF_WIDTHS * self.half_lane_px_bottom
                 )
                 if within_lane and self._valid_target(candidate, traj_data["ref_y"], component):
-                    offset_bottom = blended
-                    traj_data["lane_center_x"] = candidate
+                    lo, hi = sorted((round(candidate), round(traj_data["lane_center_x"])))
+                    if self.legacy_v3 or component[round(traj_data["ref_y"]), lo:hi+1].all():
+                        offset_bottom = blended
+                        traj_data["lane_center_x"] = candidate
+                    else:
+                        traj_data["ema_blocked"] = True
             self._ema_offset = offset_bottom
         if self.temporal:
             # The next proposal must agree with what the HUD actually displayed.
@@ -502,6 +526,23 @@ class TrajectoryEngine:
                 and displacement <= self.MAX_CORRIDOR_HALF_WIDTHS * self.half_lane_px_bottom
                 * self._perspective_scale(y))
 
+    def _region_target(self, road, mask):
+        component, center, reason = self.fallback_policy.select(mask, center_x=self.cam_center_x)
+        if reason:
+            return None, reason
+        if not self._valid_target(*center, component):
+            return None, "offset_limit"
+        support, veto = self._corridor(road, *center)
+        if veto:
+            return None, veto
+        return (component, center, support), None
+
+    def _region_result(self, data, mode, fresh):
+        component, center, support = fresh
+        data.update(mode=mode, lane_center_x=center[0], ref_y=center[1])
+        self._draw_region_edges(component, data)
+        return self._smooth(data, component & support)
+
     def _fallback(self, drivable_mask, ego_mask, traj_data):
         """Validate each candidate independently. Keep segmentation visible on abstention."""
         if ego_mask is not None:
@@ -510,20 +551,19 @@ class TrajectoryEngine:
                                  ("road", drivable_mask, "UNMARKED_CORRIDOR_FALLBACK")):
             if mask is None:
                 continue
-            component, center, reason = self.fallback_policy.select(mask, center_x=self.cam_center_x)
-            if reason is None and not self._valid_target(*center, component):
-                reason = "offset_limit"
+            fresh, reason = self._region_target(drivable_mask, mask)
+            if reason in ("disconnected_corridor", "narrow_target", "shallow_corridor"):
+                return self._withhold(traj_data, reason)
             if reason is not None:
                 traj_data["fallback_rejections"][head] = reason
                 continue
-            support, veto = self._corridor(drivable_mask, *center)
-            if veto:
-                return self._withhold(traj_data, veto)
-            traj_data.update(mode=mode, lane_center_x=center[0], ref_y=center[1])
-            self._draw_region_edges(component, traj_data)
-            return self._smooth(traj_data, component & support)
+            return self._region_result(traj_data, mode, fresh)
 
-        self.reset()
+        if self.temporal and not self.legacy_v3:
+            self._withhold(traj_data, None)
+            traj_data["mode"] = "NO_DETECTION"
+        else:
+            self.reset()
         if np.any(drivable_mask):
             traj_data["mode"] = "DRIVABLE_AREA_ONLY"
         return traj_data

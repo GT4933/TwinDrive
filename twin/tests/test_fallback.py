@@ -118,6 +118,7 @@ class FallbackTests(unittest.TestCase):
         self.process(region(120, 340))
         right = region(300, 520)
         self.assertEqual(self.process(right)["guidance_rejection"], "pending_transition")
+        self.assertEqual(self.process(right)["guidance_rejection"], "pending_transition")
         self.assertAlmostEqual(self.process(right)["lane_center_x"], 409.5)
         # A large change needs confirmation and must never reuse the road centroid.
         self.assertEqual(self.process(region(100, 540), region())["mode"], "DRIVABLE_AREA_ONLY")

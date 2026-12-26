@@ -54,25 +54,43 @@ def supported_corridor(road, x, y, *, center_x=None):
 
 
 class TransitionGuard:
-    """Require two compatible observations before accepting a contradictory change."""
+    """Confirm direction changes without ever returning a previous target."""
 
-    def __init__(self, *, after_conflict=False):
+    def __init__(self, *, after_conflict=False, legacy=False):
+        self.legacy = legacy
+        self.gap_anchor = None
+        self.misses = 0
         self.last = None
         self.pending = None
         self.required = 3 if after_conflict else 0
 
+    def miss(self):
+        """Only a comparison anchor survives up to two missing observations."""
+        self.misses += 1
+        if self.last is not None:
+            self.gap_anchor = self.last
+        self.last = self.pending = None
+        self.required = 0
+        if self.misses > 2:
+            self.gap_anchor = None
+
     def accept(self, mode, offset):
         # Offsets are signed fractions of the nominal half-lane width.
-        if self.last is not None and not self.required:
-            previous_mode, previous = self.last
+        anchor = self.last or self.gap_anchor
+        if anchor is not None:
+            previous_mode, previous = anchor
             delta = abs(previous - offset)
             reversal = previous * offset < 0 and not in_center_band(previous) and not in_center_band(offset)
-            if reversal or delta > .75 or (mode != previous_mode and delta > .50):
+            if reversal and not self.legacy:
+                self.required = 3
+            elif self.last is not None and not self.required and (
+                    reversal or delta > .75 or (mode != previous_mode and delta > .50)):
                 self.required = 2
         if self.required:
             if (self.pending is None or self.pending[0] != mode
                     or abs(self.pending[1] - offset) > .25
-                    or self.pending[1] * offset < 0):
+                    or (self.pending[1] * offset < 0 and (self.legacy or not in_center_band(offset)))
+                    or (not self.legacy and in_center_band(self.pending[1]) != in_center_band(offset))):
                 self.pending = (mode, offset, 1)
             else:
                 self.pending = (mode, offset, self.pending[2] + 1)
@@ -80,5 +98,7 @@ class TransitionGuard:
                 return False
             self.required = 0
         self.last = (mode, offset)
+        self.gap_anchor = None
+        self.misses = 0
         self.pending = None
         return True

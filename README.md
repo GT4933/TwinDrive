@@ -312,6 +312,30 @@ python -B -m unittest -v twin.tests.inference_regression
 
 The second command checks the checkpoint and manifest hashes before inference. It expects the reference CUDA environment for exact numeric comparisons, exercises CPU inference separately and runs the full `demo` wrapper including its benchmark. Generated test media go into temporary directories. See the [I7 results and limitations](docs/g3_inference_regression.md).
 
+### Semantic road holdout
+
+The [V1 audit and five-checkpoint comparison](docs/g3_v1_semantic_holdout.md) score 941 semantic-only BDD frames separately from the 658 primary validation images. Run from the project root with fresh output paths. The raw audit requires the original local datasets and training pseudo-labels.
+
+```powershell
+python -B -m twin.src.utils.v1_audit outputs/v1/audit.json
+if ($LASTEXITCODE -ne 0) { throw "V1 audit failed" }
+python -B twin/src/evaluate_semantic.py outputs/v1/results.json --device cuda
+```
+
+### Condition-specific evaluation
+
+See [V2 results and reproduction commands](docs/g3_v2_conditions.md) and the [complete condition tables](docs/g3_v2_tables.md) for matched Experiment A and LF2 results on primary BDD, IDD-Lite and the separate semantic holdout.
+
+### Video consistency
+
+See [V3 temporal stability and reproduction](docs/g3_v3_temporal.md), [individual clip results](docs/g3_v3_tables.md) and the [source manifest](docs/g3_v3_clips.csv). The audit compares production guidance with EMA disabled on the same ordered predictions and reports reversals across gaps separately.
+
+For the current video policy see [TR1–TR6 temporal regression results](docs/g3_tr_temporal.md). The historical V3 capture command retains the earlier transition policy for reproducibility.
+
+### Indian-road lane ground truth
+
+See the [V4.1–V4.3 annotation and correspondence audit](docs/g3_v4_annotation_audit.md). The 204 IDD-Lite validation frames still require verified human lane labels. Their empty lane arrays represent missing annotations.
+
 ### Benchmarking
 
 From project, the default benchmark loads Experiment A. It uses 64 evenly spaced validation images, batch one, 10 warm-up forwards and three blocks of 50 device-resident forwards. The wrapper forwards its selected architecture, weights, resize mode and optional video to the checkpoint benchmark.
