@@ -73,6 +73,10 @@ class FrameGeometry:
                 key = f"{side}_{name}"
                 result[key] = project(data.get(key), axis)
         result["lane_center_x"] = project(data.get("lane_center_x"), 0)
-        result["camera_center_x"] = project(self.content_size[0] // 2, 0)
+        result["camera_center_x"] = project(data.get("camera_center_x", self.content_size[0] // 2), 0)
         result["ref_y"] = project(data.get("ref_y"), 1)
+        if result["lane_center_x"] is not None:
+            result["offset_px"] = result["lane_center_x"] - result["camera_center_x"]
+        if data.get("measurement_width_px") is not None:
+            result["measurement_width_px"] *= self.source_size[0] / self.content_size[0]
         return result

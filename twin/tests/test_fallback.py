@@ -117,8 +117,10 @@ class FallbackTests(unittest.TestCase):
     def test_smoothing_cannot_move_target_off_region_or_across_modes(self):
         self.process(region(120, 340))
         right = region(300, 520)
+        self.assertEqual(self.process(right)["guidance_rejection"], "pending_transition")
         self.assertAlmostEqual(self.process(right)["lane_center_x"], 409.5)
-        # A switch from road to ego should immediately use the current ego centroid.
+        # A large change needs confirmation and must never reuse the road centroid.
+        self.assertEqual(self.process(region(100, 540), region())["mode"], "DRIVABLE_AREA_ONLY")
         self.assertAlmostEqual(self.process(region(100, 540), region())["lane_center_x"], 319.5)
         # Within the same mode, a supported smoothed target remains valid.
         result = self.process(region(100, 540), region(260, 420))

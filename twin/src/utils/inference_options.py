@@ -38,6 +38,7 @@ def _parse_threshold(value):
 
 
 def add_inference_arguments(parser):
+    parser.add_argument("--camera-geometry", help="JSON camera assumptions for the unpadded view")
     parser.add_argument("--smooth", type=validate_smoothing, default=DEFAULT_SMOOTHING,
                         help="Video EMA weight of the newest frame in [0, 1] (default %(default)s, 0 disables)")
     parser.add_argument("--resize-mode", choices=RESIZE_MODES, default=DEFAULT_RESIZE,
@@ -46,5 +47,9 @@ def add_inference_arguments(parser):
         parser.add_argument(f"--{head}-thresh", type=_parse_threshold, default=DEFAULT_THRESHOLD,
                             help=f"Inference only, {head} pixels require probability > threshold "
                                  "(0 to 1, default %(default)s)")
-    parser.add_argument("--use-ego", action="store_true",
-                        help="Use the road-constrained ego mask for HUD and trajectory fallback (v2/v2lf)")
+    ego = parser.add_mutually_exclusive_group()
+    ego.add_argument("--use-ego", dest="use_ego", action="store_true",
+                     help="Enable road-constrained ego HUD and fallback (default for v2lf)")
+    ego.add_argument("--no-ego", dest="use_ego", action="store_false",
+                     help="Disable the ego HUD and fallback, keeping raw predictions available")
+    parser.set_defaults(use_ego=None)

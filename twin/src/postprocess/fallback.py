@@ -26,9 +26,11 @@ class FallbackPolicy:
         if self.min_width >= self.max_width or self.center_half_width > .5:
             raise ValueError("Invalid fallback width limits")
 
-    def select(self, mask):
+    def select(self, mask, *, center_x=None):
         """Return (component, centroid, reason). A rejected region cannot supply a target."""
         h, w = mask.shape
+        if center_x is None:
+            center_x = w // 2
         start = int(.55 * h)
         count, labels, stats, _ = cv2.connectedComponentsWithStats(mask.astype(np.uint8), connectivity=8)
         if count <= 1:
@@ -45,7 +47,7 @@ class FallbackPolicy:
         x, y = float(xs.mean()), float(ys.mean() + start)
         if not component[round(y), round(x)]:
             return None, None, "unsupported_centroid"
-        if abs(x - w // 2) > self.max_displacement * w:
+        if abs(x - center_x) > self.max_displacement * w:
             return None, None, "displaced"
 
         # Measure span and fill separately so a gap between branches does not count as road.
@@ -60,7 +62,8 @@ class FallbackPolicy:
             return None, None, "gaps"
         # Allow a curved or slightly off-axis corridor to cross a band around the optical axis.
         radius = ceil(w * self.center_half_width)
-        band = rows[:, max(0, w // 2 - radius):w // 2 + radius + 1]
+        axis = round(center_x)
+        band = rows[:, max(0, axis - radius):axis + radius + 1]
         supported = (band.mean(axis=1) >= .25) & (rows.sum(axis=1) >= self.min_width * w)
         breaks = np.flatnonzero(~np.r_[False, supported, False])
         if np.diff(breaks).max() - 1 < min_rows:

@@ -15,6 +15,7 @@ import torch
 
 from twin.src import infer, evaluate
 from src.utils.checkpoints import REFERENCE
+from src.utils.dataset import TwinLiteNetDataset
 from src.utils.evaluation import evaluate_batches, evaluation_loader, selection_score
 
 RUN_ID = "b5c69fe5b30f451fb9640db2cc395426"
@@ -53,12 +54,23 @@ class ExperimentA(unittest.TestCase):
         self.assertEqual(data["geometry"].source_size, (w, h))
         if data["mode"] in ("NO_DETECTION", "DRIVABLE_AREA_ONLY"):
             self.assertEqual(data["direction"], "UNKNOWN")
-            self.assertIn("road", data["fallback_rejections"])
+            if data["guidance_rejection"] is not None:
+                self.assertEqual(data["mode"], "DRIVABLE_AREA_ONLY")
+                self.assertIn(data["guidance_rejection"], {
+                    "disconnected_corridor", "narrow_target", "shallow_corridor",
+                    "corridor_conflict", "pending_transition",
+                })
+            else:
+                self.assertIn("road", data["fallback_rejections"])
             for key in ("offset_cm", "ref_y", "lane_center_x", "left_x", "left_y", "right_x", "right_y"):
                 self.assertIsNone(data[key])
         else:
             self.assertIn(data["direction"], ("LEFT", "CENTER", "RIGHT"))
-            self.assertTrue(0 <= data["offset_cm"] <= 450)
+            self.assertTrue(abs(data["offset_normalized"]) <= 1.5)
+            if data["offset_cm"] is not None:
+                self.assertAlmostEqual(data["offset_cm"], abs(data["offset_px"]) * 375 / data["measurement_width_px"])
+            else:
+                self.assertIsNotNone(data["offset_unavailable_reason"])
             self.assertTrue(0 <= data["ref_y"] < h and 0 <= data["lane_center_x"] < w)
         for side in ("left", "right"):
             x, y = data[side + "_x"], data[side + "_y"]
@@ -77,12 +89,13 @@ class ExperimentA(unittest.TestCase):
         self.assertEqual(ck["progress"]["best_update"], 5480)
         device = torch.device("cuda")
         model, transform, binary = evaluate.build_model("v2lf", REFERENCE, device)
-        dataset = evaluate.TwinLiteNetDataset(VAL, is_train=False, transform=transform, with_ego=True)
+        dataset = TwinLiteNetDataset(VAL, is_train=False, transform=transform, with_ego=True)
         self.assertEqual(len(set(dataset.filenames)), 658)
         loader = evaluation_loader(dataset, device, 8, 0)
         pipeline = ObservedPipeline()
         self.assertEqual(pipeline.arch, "v2lf")
-        self.assertFalse(pipeline.use_ego or pipeline.model.training)
+        self.assertTrue(pipeline.use_ego)
+        self.assertFalse(pipeline.model.training)
         self.assertEqual(pipeline.device.type, "cuda")
         for key, value in pipeline.model.state_dict().items():
             self.assertTrue(torch.equal(value.cpu(), ck["model_state_dict"][key]), key)
@@ -128,8 +141,13 @@ class ExperimentA(unittest.TestCase):
                     if data["mode"] in ("EGO_LANE_FALLBACK", "UNMARKED_CORRIDOR_FALLBACK"):
                         mask = pred.constrained_ego_mask if data["mode"] == "EGO_LANE_FALLBACK" else pred.road_mask
                         self.assertEqual(mask[round(data["ref_y"]), round(data["lane_center_x"])], 1, name)
-                        self.assertLess(data["offset_cm"], 450, name)
-                    elif data["mode"] != "LANE_GUIDANCE":
+                        self.assertIsNone(data["offset_cm"], name)
+                        self.assertEqual(data["offset_unavailable_reason"], "region_centroid")
+                    elif data["mode"] == "LANE_GUIDANCE":
+                        self.assertIsNone(data["lane_rejection"])
+                        self.assertEqual(pred.road_mask[round(data["ref_y"]), round(data["lane_center_x"])], 1, name)
+                        self.assertLessEqual(abs(data["offset_normalized"]), .75, name)
+                    else:
                         self.assertEqual(data["mode"] == "DRIVABLE_AREA_ONLY", bool(pred.road_mask.any()), name)
                     self.assertEqual(pred.geometry.padding, (0, 0, 0, 0))
                     for prob, mask, expected in zip(
@@ -154,13 +172,14 @@ class ExperimentA(unittest.TestCase):
             self.assertEqual(value, ck["metrics"][key], key)
         self.assertEqual(selection_score(metrics), ck["best_score"])
         print(f"Matched {len(metrics)} metrics, score {selection_score(metrics)}. Modes {modes}", flush=True)
-        self.assertEqual(bdd_modes, {"LANE_GUIDANCE": 187, "EGO_LANE_FALLBACK": 173,
-                                     "UNMARKED_CORRIDOR_FALLBACK": 8, "DRIVABLE_AREA_ONLY": 84, "NO_DETECTION": 2})
+        # R3/R4 snapshot from independent FP32 replay, including shared vetoes.
+        self.assertEqual(bdd_modes, {"LANE_GUIDANCE": 86, "EGO_LANE_FALLBACK": 230,
+                                     "UNMARKED_CORRIDOR_FALLBACK": 13, "DRIVABLE_AREA_ONLY": 123, "NO_DETECTION": 2})
         self.assertEqual(bdd_empty_activations, ["bdd100k_bf538a51-8782f04d.png"])
-        self.assertEqual(modes[True], {"LANE_GUIDANCE": 276, "EGO_LANE_FALLBACK": 260,
-                                       "UNMARKED_CORRIDOR_FALLBACK": 13, "DRIVABLE_AREA_ONLY": 107, "NO_DETECTION": 2})
-        self.assertEqual(modes[False], {"LANE_GUIDANCE": 276, "UNMARKED_CORRIDOR_FALLBACK": 221,
-                                        "DRIVABLE_AREA_ONLY": 159, "NO_DETECTION": 2})
+        self.assertEqual(modes[True], {"LANE_GUIDANCE": 141, "EGO_LANE_FALLBACK": 343,
+                                      "UNMARKED_CORRIDOR_FALLBACK": 18, "DRIVABLE_AREA_ONLY": 154, "NO_DETECTION": 2})
+        self.assertEqual(modes[False], {"LANE_GUIDANCE": 135, "UNMARKED_CORRIDOR_FALLBACK": 266,
+                                       "DRIVABLE_AREA_ONLY": 255, "NO_DETECTION": 2})
         self.assertEqual(digest(REFERENCE), CHECKPOINT_SHA)
 
     def test_repeatability_and_geometry(self):

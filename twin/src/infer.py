@@ -18,9 +18,11 @@ for p in [ROOT, os.path.join(ROOT, "twin"), os.path.join(ROOT, "base_paper")]:
         sys.path.insert(0, p)
 
 from src.postprocess.trajectory import TrajectoryEngine
+from src.utils.camera_geometry import CameraGeometry
 from src.utils.checkpoints import load_model
 from src.utils.dataset import validation_transform
 from src.utils.evaluation import check_logits, fp32_evaluation
+from src.utils.hud_status import draw_panel, guidance_status, offset_label
 from src.utils.frame_geometry import FrameGeometry, validate_frame
 from src.utils.inference_io import check_destination, save_image, select_images, staged_output, verify_video, video_rate
 from src.utils.inference_options import (DEFAULT_RESIZE, DEFAULT_SMOOTHING, DEFAULT_THRESHOLD, RESIZE_MODES,
@@ -72,50 +74,33 @@ class HUDVisualizer:
         left_x, left_y = trajectory_data["left_x"], trajectory_data["left_y"]
         right_x, right_y = trajectory_data["right_x"], trajectory_data["right_y"]
 
+        boundary_color = (255, 255, 0) if trajectory_data["mode"] == "LANE_GUIDANCE" else (78, 196, 255)
         if left_x is not None and left_y is not None:
             pts_left = np.array([np.transpose(np.vstack([left_x, left_y]))], dtype=np.int32)
-            cv2.polylines(overlay, pts_left, isClosed=False, color=(255, 255, 0), thickness=4)
+            cv2.polylines(overlay, pts_left, isClosed=False, color=boundary_color, thickness=4)
 
         if right_x is not None and right_y is not None:
             pts_right = np.array([np.transpose(np.vstack([right_x, right_y]))], dtype=np.int32)
-            cv2.polylines(overlay, pts_right, isClosed=False, color=(255, 255, 0), thickness=4)
+            cv2.polylines(overlay, pts_right, isClosed=False, color=boundary_color, thickness=4)
 
         # Place both anchors at the row used for the offset measurement.
-        offset = trajectory_data["offset_cm"]
-        offset_label = "unavailable"
-        if offset is not None:
+        if trajectory_data["lane_center_x"] is not None:
             y = round(trajectory_data["ref_y"])
             camera = (round(trajectory_data["camera_center_x"]), y)
             target = (round(trajectory_data["lane_center_x"]), y)
             cv2.circle(overlay, camera, 8, (0, 0, 255), -1)
             cv2.circle(overlay, target, 8, (0, 255, 0), -1)
             cv2.line(overlay, camera, target, (0, 255, 255), 3)
-            offset_label = f"{abs(offset):.1f} cm ({trajectory_data['direction']})"
 
-        # Fit the dashboard into narrow source frames without stretching the image.
-        mode = trajectory_data["mode"]
-        color = (0, 255, 120) if mode == "LANE_GUIDANCE" else (0, 180, 255)
-        scale = min(1.0, width / 420, height / 220)
-        def point(x, y):
-            return round(x * scale), round(y * scale)
-
-        cv2.rectangle(overlay, point(10, 10), point(410, 105), (15, 23, 42), -1)
-        cv2.rectangle(overlay, point(10, 10), point(410, 105), (51, 65, 85), 1)
-        for text, y, size, tint in [
-            (f"MODE: {mode}", 32, 0.45, color),
-            (f"OFFSET: {offset_label}", 56, 0.5, (241, 245, 249)),
-            (f"INFERENCE SPEED: {fps:.1f} FPS", 80, 0.48, (56, 189, 248)),
-        ]:
-            cv2.putText(overlay, text, point(20, y), cv2.FONT_HERSHEY_SIMPLEX, size * scale, tint, 1, cv2.LINE_AA)
-
+        draw_panel(overlay, trajectory_data, fps)
         return overlay
 
 
 class ADASInferencePipeline:
     """Executes end-to-end model inference, trajectory post-processing, and HUD generation."""
     def __init__(self, weights_path=None, device=None, lane_thresh=DEFAULT_THRESHOLD, ema_alpha=0.0,
-                 use_ego=False, arch="auto", *, road_thresh=DEFAULT_THRESHOLD, ego_thresh=DEFAULT_THRESHOLD,
-                 resize_mode=DEFAULT_RESIZE, fallback_policy=None):
+                 use_ego=None, arch="auto", *, road_thresh=DEFAULT_THRESHOLD, ego_thresh=DEFAULT_THRESHOLD,
+                 resize_mode=DEFAULT_RESIZE, fallback_policy=None, temporal=None, camera_geometry=None):
         if resize_mode not in RESIZE_MODES:
             raise ValueError(f"Unknown resize mode {resize_mode!r}")
         ema_alpha = validate_smoothing(ema_alpha)
@@ -124,9 +109,9 @@ class ADASInferencePipeline:
         self.lane_thresh = validate_threshold(lane_thresh)
         self.ego_thresh = validate_threshold(ego_thresh)
         self.device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
-        self.use_ego = use_ego
         print(f"Initializing ADAS pipeline on {self.device} (FP32)")
         self.model, self.arch = load_model(arch, weights_path, self.device)
+        self.use_ego = self.arch == "v2lf" if use_ego is None else use_ego
         ego_mode = "road-constrained" if self.use_ego else "off"
         if self.arch in ("v1", "base"):
             ego_mode = "unavailable"
@@ -142,7 +127,8 @@ class ADASInferencePipeline:
             check_logits(outputs, "inference warm-up")
         self._sync()
         self.trajectory_engine = TrajectoryEngine(image_shape=SIZE, ema_alpha=ema_alpha,
-                                                  fallback_policy=fallback_policy)
+                                                  fallback_policy=fallback_policy, temporal=temporal,
+                                                  camera_geometry=camera_geometry)
         self.hud_visualizer = HUDVisualizer()
 
     def _sync(self):
@@ -201,13 +187,15 @@ class ADASInferencePipeline:
         engine = self.trajectory_engine
         if geometry.content_size != (engine.W, engine.H):
             self.trajectory_engine = TrajectoryEngine(image_shape=geometry.content_size, ema_alpha=engine.ema_alpha,
-                                                      fallback_policy=engine.fallback_policy)
+                                                      fallback_policy=engine.fallback_policy, temporal=engine.temporal,
+                                                      camera_geometry=engine.camera_geometry)
         ego_mask = prediction.constrained_ego_mask if self.use_ego else None
         fitted = self.trajectory_engine.process_frame(
             geometry.content(prediction.road_mask), geometry.content(prediction.lane_mask),
             geometry.content(ego_mask), lane_prob=geometry.content(prediction.lane_prob)
         )
         trajectory_data = geometry.source_trajectory(fitted)
+        trajectory_data.update(guidance_status(trajectory_data))
         hud_frame = self.hud_visualizer.draw_hud(
             bgr_image, geometry.source_mask(prediction.road_mask), geometry.source_mask(prediction.lane_mask),
             trajectory_data, fps=prediction.fps, ego_mask=geometry.source_mask(ego_mask)
@@ -223,12 +211,13 @@ def run_batch_inference(
     bdd_only=False,
     lane_thresh=DEFAULT_THRESHOLD,
     weights_path=None,
-    use_ego=False,
+    use_ego=None,
     arch="auto",
     *,
     road_thresh=DEFAULT_THRESHOLD,
     ego_thresh=DEFAULT_THRESHOLD,
     resize_mode=DEFAULT_RESIZE,
+    camera_geometry=None,
 ):
     """Run selected images independently, failing on any unreadable input or unsuccessful write."""
     output = Path(output_dir)
@@ -247,13 +236,15 @@ def run_batch_inference(
         if pipeline is None:
             pipeline = ADASInferencePipeline(weights_path=weights_path, use_ego=use_ego, arch=arch,
                                              road_thresh=road_thresh, lane_thresh=lane_thresh,
-                                             ego_thresh=ego_thresh, resize_mode=resize_mode)
+                                             ego_thresh=ego_thresh, resize_mode=resize_mode,
+                                             camera_geometry=camera_geometry)
         annotated, data, fps = pipeline.process_image(image)
         save_image(target, annotated)
         elapsed_ms += 1000.0 / fps
-        offset = "unavailable" if data["offset_cm"] is None else f"{data['offset_cm']:.1f} cm ({data['direction']})"
-        print(f"[{index:02d}/{len(paths):02d}] Processed '{path.name}' | Speed: {fps:.1f} FPS | "
-              f"Mode: {data['mode']} | Offset: {offset} -> Saved to '{target}'")
+        offset = offset_label(data)
+        print(f"[{index:02d}/{len(paths):02d}] Processed '{path.name}' | Model: {fps:.1f} FPS | "
+              f"Mode: {data['mode']} | {data['guidance_source']} | Fit confidence {data['guidance_confidence']} | "
+              f"{offset} | {data['guidance_detail']} | {data['calibration_status']} -> Saved to '{target}'")
 
     mean_ms = elapsed_ms / len(paths)
     print(f"Model-only latency: {mean_ms:.2f} ms/frame mean (~{1000.0 / mean_ms:.0f} FPS), "
@@ -261,8 +252,9 @@ def run_batch_inference(
 
 
 def run_video_inference(video_path, output_path, weights_path=None, lane_thresh=DEFAULT_THRESHOLD,
-                        ema_alpha=DEFAULT_SMOOTHING, use_ego=False, arch="auto", *,
-                        road_thresh=DEFAULT_THRESHOLD, ego_thresh=DEFAULT_THRESHOLD, resize_mode=DEFAULT_RESIZE):
+                        ema_alpha=DEFAULT_SMOOTHING, use_ego=None, arch="auto", *,
+                        road_thresh=DEFAULT_THRESHOLD, ego_thresh=DEFAULT_THRESHOLD, resize_mode=DEFAULT_RESIZE,
+                        camera_geometry=None):
     """Write a constant-size MP4 and verify the decoded output before publishing it."""
     source, target = Path(video_path), Path(output_path)
     if not source.is_file():
@@ -287,9 +279,10 @@ def run_video_inference(video_path, output_path, weights_path=None, lane_thresh=
             size = frame.shape[:2][::-1]
             if any(n % 2 for n in size):
                 raise ValueError(f"MP4 requires even frame dimensions to avoid cropping, got {size}")
-            pipeline = ADASInferencePipeline(weights_path=weights_path, ema_alpha=ema_alpha,
+            pipeline = ADASInferencePipeline(weights_path=weights_path, ema_alpha=ema_alpha, temporal=True,
                                              use_ego=use_ego, arch=arch, road_thresh=road_thresh,
-                                             lane_thresh=lane_thresh, ego_thresh=ego_thresh, resize_mode=resize_mode)
+                                             lane_thresh=lane_thresh, ego_thresh=ego_thresh, resize_mode=resize_mode,
+                                             camera_geometry=camera_geometry)
             writer = cv2.VideoWriter(str(staged), cv2.VideoWriter_fourcc(*"mp4v"), fps_in, size)
             try:
                 if not writer.isOpened():
@@ -337,6 +330,7 @@ def main(argv=None):
 
     args = parser.parse_args(argv)
     options = dict(weights_path=args.weights, use_ego=args.use_ego, arch=args.arch, resize_mode=args.resize_mode,
+                   camera_geometry=CameraGeometry.from_json(args.camera_geometry) if args.camera_geometry else None,
                    road_thresh=args.road_thresh, lane_thresh=args.lane_thresh, ego_thresh=args.ego_thresh)
 
     if args.video is not None:

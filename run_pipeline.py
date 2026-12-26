@@ -271,8 +271,10 @@ def main():
     else:
         infer_cmd.extend(["--samples", str(args.samples), "--random", "--output", args.output_dir])
         step = "6. Batch Image ADAS HUD Inference"
-    if args.use_ego:
-        infer_cmd.append("--use-ego")
+    if args.camera_geometry is not None:
+        infer_cmd.extend(["--camera-geometry", args.camera_geometry])
+    if args.use_ego is not None:
+        infer_cmd.append("--use-ego" if args.use_ego else "--no-ego")
     run_command(step, infer_cmd)
 
     # -------------------------------------------------------------

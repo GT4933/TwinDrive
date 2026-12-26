@@ -9,7 +9,7 @@ From one dashcam frame, the model predicts:
 - **lane lines:** painted markings and kerbs, as BDD100K labels them;
 - **ego region** (v2 models) estimates the directly drivable area, including on roads without visible lane markings.
 
-A post-processing step fits the lane boundaries and estimates the car's lateral offset for a HUD.
+A post-processing step fits lane boundaries and displays the target displacement from the camera reference.
 
 ---
 
@@ -44,7 +44,9 @@ These historical single-run results used the earlier 10,204-image validation set
 
 **Caveats:**
 - The baseline has only been trained for 3 epochs so far, so the 10-epoch row is not yet a like-for-like comparison.
-- The cm lane offset on the HUD is **uncalibrated** (an assumed camera geometry); treat it as a demo.
+- The HUD shows **uncalibrated** lane estimates in cm and image-only targets in px. An active target can have `offset_cm=None`. Check `lane_center_x` for target availability. See [offset fields and limits](docs/g3_camera_geometry.md#hc3hc5-offset-telemetry).
+- The [H6 physical validation protocol and recording sheets](docs/g3_h6_physical_validation.md) describe the independent measurements still required to assess physical accuracy.
+- Optional `--camera-geometry twin/camera_geometry.example.json` works with both inference entry points for images and video. The [example profile](twin/camera_geometry.example.json) reproduces the defaults. See [HC1 and HC2](docs/g3_camera_geometry.md) for coordinate conventions and limitations.
 - IDD has no lane labels, so there is no IDD lane score.
 
 Detailed technical analyses and architectural deep-dives are located in `docs/` (`docs/project_flow_analysis_g2.md`, `docs/model_comparison_analysis.md`, etc.).
@@ -218,7 +220,7 @@ python twin/src/infer.py --source path/to/images --samples 20 --output twin/outp
 ```
 - `--source` can be a folder of PNG or JPEG files or a single image. Use a separate output directory for a folder and a positive sample count. Missing inputs, empty selections, unreadable images and failed writes stop the command with an error. Each completed image is saved independently.
 - Add `--random --bdd-only` to sample from the validation set.
-- Add `--use-ego` to draw the predicted ego region inside the road and consider it for trajectory fallback.
+- v2lf enables guarded ego fallback and the ego overlay by default. Use `--no-ego` to disable both or `--use-ego` to enable them explicitly on v2 or v2lf. See [R3–R5 verification](docs/g3_guidance_r3_r5.md).
 
 ### Video
 ```bash
@@ -254,7 +256,7 @@ For analysis, call `ADASInferencePipeline.predict(bgr_image)`. It returns a `Seg
 | `constrained_ego_mask` | Intersection of `raw_ego_mask` and `road_mask` |
 | `fps` | Model-only frame rate |
 
-The v2 and v2lf models expose both ego masks even with `--use-ego` off. The flag controls whether the HUD and trajectory fallback receive the constrained mask. The v1 and base models return `None` for all ego fields. The existing `process_image(bgr_image)` call still returns `(hud_frame, trajectory_data, fps)`.
+The v2 and v2lf models expose both ego masks even with `--no-ego`. The setting controls whether the HUD and trajectory engine receive the constrained mask. The v1 and base models return `None` for all ego fields. The existing `process_image(bgr_image)` call still returns `(hud_frame, trajectory_data, fps)`.
 
 On Experiment A's 454 BDD validation images, 0.50 yielded the highest lane IoU (14.2541%) among the seven thresholds checked (0.30, 0.40, 0.45, 0.50, 0.55, 0.60 and 0.70). At the defaults, intersecting the ego prediction with the road removed 104,255 false positives and 65,749 true positives across 451 images. This raised ego precision from 80.0751% to 80.6309% and lowered recall from 82.3434% to 81.8165%. Use the raw ego mask for comparisons with the saved checkpoint metrics.
 
@@ -263,9 +265,12 @@ On Experiment A's 454 BDD validation images, 0.50 yielded the highest lane IoU (
 |---|---|
 | Green | drivable area |
 | Red | lane pixels (painted lines and kerbs) |
-| Blue-green tint (`--use-ego`) | predicted ego lane inside the predicted road |
-| Cyan curves | fitted lane boundaries, drawn only when confident |
-| Red / green dots + yellow line | car centre, estimated lane centre and the offset between them |
+| Blue-green tint (ego enabled) | predicted ego lane inside the predicted road |
+| Cyan curves | fitted lane boundaries |
+| Amber curves | edges of the fallback region |
+| Red / green dots + yellow line | camera reference, guidance target and their separation on the same image row |
+
+The [H4 and H5 HUD](docs/g3_hud_status.md) identifies the target source and explains when guidance is withheld. Fit confidence describes the geometric evidence. It is independent of segmentation probabilities and does not establish physical accuracy. Model FPS excludes preprocessing, postprocessing, rendering and video I/O.
 
 Direct inference uses Experiment A by default. With explicit weights, `--arch auto` reads the checkpoint metadata or recognizes the decoder keys of older state dictionaries. The wrapper defaults to `--arch v2lf`. Specify the matching architecture for other models. Explicit architecture mismatches fail before the first forward pass. The v1 default is `twin/weights/best_model.pth`. For v2, supply `--weights`.
 

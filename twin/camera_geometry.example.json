@@ -1,0 +1,9 @@
+{
+  "reference_width": 640,
+  "reference_height": 360,
+  "camera_center_x": null,
+  "horizon_y": 144,
+  "lane_width_bottom_px": 250,
+  "nominal_lane_width_cm": 375,
+  "min_measurement_scale": 0.15
+}

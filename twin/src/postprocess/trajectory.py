@@ -2,36 +2,41 @@ import numpy as np
 import cv2
 
 from .fallback import FallbackPolicy
+from .guidance import TransitionGuard, in_center_band, supported_corridor
+from ..utils.camera_geometry import CameraGeometry
 
 class TrajectoryEngine:
     """
     Processes raw binary segmentation masks into physical telemetry,
     trajectory polynomials, and mode-switching logic.
     """
-    def __init__(self, image_shape=(640, 360), ema_alpha=0.0, *, fallback_policy=None):
+    def _corridor(self, road, x, y):
+        return supported_corridor(road, x, y, center_x=self.cam_center_x)
+
+    def __init__(self, image_shape=(640, 360), ema_alpha=0.0, *, fallback_policy=None, temporal=None,
+                 camera_geometry=None):
         self.fallback_policy = fallback_policy if fallback_policy is not None else FallbackPolicy()
         self.W, self.H = image_shape[0], image_shape[1]
-        self.cam_center_x = self.W // 2
-
-        # Rough physical calibration: Assuming a standard lane is ~3.7 meters wide
-        # and occupies ~250 pixels at the bottom edge of a 640x360 frame.
-        # 370 cm / 250 px = ~1.5 cm/px
-        self.cm_per_pixel = 1.5
-
-        # Flat-road perspective: rows at the horizon have zero apparent width. ~40% down the frame is a typical
-        # horizon for a dashcam (untuned); 125 px is half a lane at the bottom row (250 px lane, see above).
-        self.horizon_y = 0.40 * self.H
-        self.half_lane_px_bottom = 125
+        self.camera_geometry = CameraGeometry() if camera_geometry is None else camera_geometry
+        geometry = self.camera_geometry.resolve(self.W, self.H)
+        self.geometry = geometry
+        self.cam_center_x = geometry.center_x
+        self.cm_per_pixel = geometry.cm_per_pixel
+        self.horizon_y = geometry.horizon_y
+        self.half_lane_px_bottom = geometry.half_lane_px_bottom
 
         # Temporal smoothing for video: weight of the newest frame in an exponential moving average.
         # 0 disables smoothing (independent images); ~0.3-0.5 suits 30 FPS video.
         self.ema_alpha = ema_alpha
+        self.temporal = ema_alpha > 0 if temporal is None else temporal
         self.reset()
 
     def reset(self):
         """Forget smoothing state (call between unrelated images or video clips)."""
         self._ema_offset = None
         self._ema_mode = None
+        self._transition = TransitionGuard()
+        self._width_track = None
 
     # A fitted boundary is only used (and drawn) when the model is confident about the line's pixels and the
     # curve actually follows them. Otherwise that side is treated as "not seen".
@@ -49,111 +54,351 @@ class TrajectoryEngine:
 
         # Default fallback payload
         traj_data = {
+            "camera_center_x": self.cam_center_x,
+            "calibration_status": "uncalibrated",
             "mode": "NO_DETECTION",
             "fallback_rejections": {},
+            "guidance_rejection": None,
+            "width_source": None,
+            "width_ratio": None,
             "left_x": None, "left_y": None,
             "right_x": None, "right_y": None,
             "lane_center_x": None, "ref_y": None,
             "offset_cm": None,
+            "offset_px": None, "offset_normalized": None,
+            "offset_source": None, "measurement_width_px": None,
+            "offset_unavailable_reason": "no_target",
             "direction": "UNKNOWN"
         }
 
-        # 1. ROI Mask: Ignore upper 50% of the image (sky, trees, powerlines). Starting just below the horizon
-        #    also keeps neighbouring lane lines from merging into one blob where they converge.
-        roi_mask = np.zeros_like(lane_mask)
-        roi_mask[int(self.H * 0.50):, :] = 1
-        clean_lanes = cv2.bitwise_and(lane_mask, lane_mask, mask=roi_mask)
+        if self._width_track is not None:
+            self._width_track["age"] += 1
+            if self._width_track["age"] > 5:
+                self._width_track = None
+        fits = self._boundaries(lane_mask, lane_prob)
 
-        # A tall, narrow kernel (3x35) connects vertical dashes without bridging horizontal noise
-        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 35))
-        clean_lanes = cv2.morphologyEx(clean_lanes, cv2.MORPH_CLOSE, kernel)
-
-        # 2. Area Thresholding (Must be at least 0.4% of the image to be a real lane)
-        min_pixels = int(self.H * self.W * 0.004)
-        if np.count_nonzero(clean_lanes) < min_pixels:
+        target, reason = self._lane_target(fits, drivable_mask)
+        if len(fits) == 1:
+            source, ratio = "nominal", 1.
+            if reason in ("offset_limit", "unsupported_target", "insufficient_road"):
+                estimate = self._single_width(fits, drivable_mask, ego_mask)
+                if estimate is not None:
+                    source, ratio = estimate
+                    candidate, _ = self._lane_target(fits, drivable_mask, ratio)
+                    if candidate and self._consistent_recovery(candidate, drivable_mask, ego_mask):
+                        target, reason = candidate, None
+            if target:
+                traj_data.update(width_source=source, width_ratio=ratio)
+        traj_data["lane_rejection"] = reason
+        if target is None:
             return self._fallback(drivable_mask, ego_mask, traj_data)
 
-        # 3. Contour Extraction & Filtering
-        contours, _ = cv2.findContours(clean_lanes, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
-        valid_lines = []
-        for cnt in contours:
-            # Reject tiny noise artifacts
-            if cv2.contourArea(cnt) < 100:
+        center, row, radius = target
+        support, veto = self._corridor(drivable_mask, center, row)
+        if veto:
+            return self._withhold(traj_data, veto)
+        if self._conflicting_region(drivable_mask, ego_mask, center, row):
+            return self._withhold(traj_data, "corridor_conflict")
+        traj_data.update(mode="LANE_GUIDANCE", lane_center_x=center, ref_y=float(row))
+        for side, (poly, lo, hi, _) in fits.items():
+            ys = np.linspace(lo, hi, num=20).astype(np.int32)
+            traj_data[f"{side}_x"] = poly(ys).astype(np.int32)
+            traj_data[f"{side}_y"] = ys
+        result = self._smooth(traj_data, support, lane_radius=radius)
+        if len(fits) == 2 and result["mode"] == "LANE_GUIDANCE":
+            self._record_width(fits, row, result)
+        if result["mode"] == "LANE_GUIDANCE":
+            self._estimate_lane_offset(result, fits, row)
+            if len(fits) == 2 and self._width_track is not None:
+                # Keep image-space recovery independent of eligibility for cm.
+                self._width_track["measurable"] = result["offset_cm"] is not None
+        return result
+
+    def _nominal_width(self, rows):
+        return 2 * self.half_lane_px_bottom * self.geometry.perspective_scale(rows)
+
+    @staticmethod
+    def _stable_ratio(values):
+        """Robust scale relative to nominal perspective, with bounded uncertainty."""
+        if len(values) < 12 or not np.isfinite(values).all():
+            return None
+        ratio = float(np.median(values))
+        if .65 <= ratio <= 1.75 and np.quantile(abs(values - ratio), .8) <= .15 * ratio:
+            return ratio
+        return None
+
+    def _record_width(self, fits, row, result):
+        left, right = fits["left"], fits["right"]
+        shared = np.intersect1d(left[3], right[3], assume_unique=True)[-30:]
+        widths = right[0](shared) - left[0](shared)
+        ratio = self._stable_ratio(widths / self._nominal_width(shared))
+        result.update(width_source="paired", width_ratio=ratio)
+        self._width_track = None
+        if self.temporal and ratio is not None:
+            self._width_track = dict(age=0, ratio=ratio, row=row, left=left, right=right)
+
+    def _single_width(self, fits, road, ego):
+        """Retry only rejected single fits, without changing displacement limits."""
+        side, (line, _, _, rows) = next(iter(fits.items()))
+        track = self._width_track
+        if track is not None:
+            prior = track[side]
+            shared = np.intersect1d(rows, prior[3], assume_unique=True)[-20:]
+            if len(shared) >= 12 and abs(rows[-1] - track["row"]) <= .15 * self.H:
+                drift = abs(line(shared) - prior[0](shared)) / self._nominal_width(shared)
+                if np.quantile(drift, .8) <= .12:
+                    return "recent_pair", track["ratio"]
+            self._width_track = None
+
+        # For independent images a bounded region can supply the missing edge.
+        # Reject border truncation, multiple runs and a poor match to the visible line.
+        mask = road if ego is None else (road > 0) & (ego > 0)
+        component, point, reason = self.fallback_policy.select(mask, center_x=self.cam_center_x)
+        if reason or not self._valid_target(*point, component):
+            return None
+        rows = rows[-24:]
+        pixels = component[rows]
+        left = pixels.argmax(axis=1)
+        right = self.W - 1 - pixels[:, ::-1].argmax(axis=1)
+        widths = right - left
+        nominal = self._nominal_width(rows)
+        edge = left if side == "left" else right
+        ok = ((left > 0) & (right < self.W - 1) & (left < self.cam_center_x)
+              & (right > self.cam_center_x) & (pixels.sum(axis=1) == widths + 1)
+              & (abs(edge - line(rows)) <= .20 * nominal))
+        if not ok[-1] or ok.mean() < .70:
+            return None
+        # The marking may sit outside the predicted pavement by several pixels.
+        # Measure from the observed marking to the opposite edge, not edge to edge.
+        separation = right - line(rows) if side == "left" else line(rows) - left
+        ratio = self._stable_ratio(separation[ok] / nominal[ok])
+        if ratio is not None:
+            return ("ego_edges" if ego is not None else "road_edges"), ratio
+        return None
+
+    def _consistent_recovery(self, candidate, road, ego):
+        """A retry must not displace a credible fallback by more than the HUD dead zone."""
+        x, y, _ = candidate
+        offset = (x - self.cam_center_x) / self._perspective_scale(y)
+        masks = [road] if ego is None else [(road > 0) & (ego > 0), road]
+        for mask in masks:
+            component, point, reason = self.fallback_policy.select(mask, center_x=self.cam_center_x)
+            if reason or not self._valid_target(*point, component):
                 continue
+            _, veto = self._corridor(road, *point)
+            if veto:
+                return False
+            # A one-sided retry should not interrupt a continuing fallback
+            # and reset its smoothing for a single frame.
+            if self.temporal and self._ema_mode in (
+                    "EGO_LANE_FALLBACK", "UNMARKED_CORRIDOR_FALLBACK"):
+                return False
+            current = (point[0] - self.cam_center_x) / self._perspective_scale(point[1])
+            return in_center_band((offset - current) / self.half_lane_px_bottom)
+        return True
 
-            x, y, w, h = cv2.boundingRect(cnt)
-            # Reject horizontal lines (bumpers, crosswalks) by requiring vertical height
-            if h < 30:
+    def _conflicting_region(self, road, ego, center, row):
+        """Compare against an independently accepted fallback on the fitted row."""
+        masks = [road] if ego is None else [(ego > 0) & (road > 0), road]
+        half = self.half_lane_px_bottom * self._perspective_scale(row)
+        for mask in masks:
+            component, point, reason = self.fallback_policy.select(mask, center_x=self.cam_center_x)
+            if reason or not self._valid_target(*point, component):
                 continue
-            # Reject blobs far wider than they are tall (crosswalk patches, painted road text); lane lines
-            # seen in perspective can be ~3x wider than tall, so the limit is generous
-            if w > 4 * h:
+            xs = np.flatnonzero(component[row])
+            if len(xs) < .08 * self.W:
                 continue
+            other = float(xs.mean())
+            if not component[row, round(other)]:
+                continue
+            return (abs(center - other) > 1.5 * half
+                    and abs(center - self.cam_center_x) > .25 * half
+                    and (center - self.cam_center_x) * (other - self.cam_center_x) < 0)
+        return False
 
-            valid_lines.append(cnt.reshape(-1, 2))
-
-        if not valid_lines:
-            return self._fallback(drivable_mask, ego_mask, traj_data)
-
-        # 4. Pick the ego-lane boundaries: on each side, the line whose near (bottom) end is closest to
-        #    the camera centre. Merging every line on a side would mix in the neighbouring lanes' markings.
-        left_line, right_line = self._nearest_lines(valid_lines)
-
-        # 5. Polynomial Curve Fitting (x as a function of y) through each line's row centres, only over the
-        #    rows where it was seen (the bonnet usually hides the bottom of the frame, and extending a
-        #    quadratic past its data swings it off-screen). Unconfident or badly fitting lines are dropped.
-        fits = {}
-        for side, line in (("left", left_line), ("right", right_line)):
-            fit = self._fit_lane_line(line, clean_lanes, lane_prob)
-            if fit is not None:
-                fits[side] = fit
-
-        # 6. Arbitration & Telemetry Calculation
-        if fits:
-            traj_data["mode"] = "LANE_GUIDANCE"
-            for side, (poly, y_lo, y_hi) in fits.items():
-                plot_y = np.linspace(y_lo, y_hi, num=20).astype(np.int32)
-                traj_data[f"{side}_x"], traj_data[f"{side}_y"] = poly(plot_y).astype(np.int32), plot_y
-
-            # Measure at the lowest row both lines actually reach (closest to the car without extrapolating)
-            ref_y = min(y_hi for _, _, y_hi in fits.values())
-            half_lane = self.half_lane_px_bottom * self._perspective_scale(ref_y)
-            if len(fits) == 2:
-                center_x = (fits["left"][0](ref_y) + fits["right"][0](ref_y)) / 2.0
-            elif "left" in fits:
-                # If only the left line is visible, the centre is half a lane (at this row's scale) to its right
-                center_x = fits["left"][0](ref_y) + half_lane
-            else:
-                center_x = fits["right"][0](ref_y) - half_lane
-
-            traj_data["lane_center_x"] = float(center_x)
-            traj_data["ref_y"] = float(ref_y)
+    def _withhold(self, data, reason, *, pending=False):
+        """No stale telemetry, fitted edges or alternative fallback after a veto."""
+        if pending:
+            self._ema_offset = self._ema_mode = None
+            self._width_track = None
         else:
-            return self._fallback(drivable_mask, ego_mask, traj_data)
+            self.reset()
+            if self.temporal and reason == "corridor_conflict":
+                self._transition = TransitionGuard(after_conflict=True)
+        data.update(mode="DRIVABLE_AREA_ONLY", direction="UNKNOWN", guidance_rejection=reason,
+                    offset_cm=None, ref_y=None, lane_center_x=None,
+                    left_x=None, left_y=None, right_x=None, right_y=None)
+        return data
 
-        return self._smooth(traj_data)
+    # These bounds are fractions of the estimated lane width, not camera calibration.
+    MAX_OFFSET_HALF_WIDTHS = 0.75
+    # The road fallback may describe a wider corridor than the ego lane.
+    MAX_CORRIDOR_HALF_WIDTHS = 1.5
+    MIN_SHARED_ROWS = 12
+
+    def _lane_target(self, fits, road, width_ratio=1.):
+        """Check the fitted corridor before publishing any boundary or telemetry."""
+        if not fits:
+            return None, "no_boundary"
+        if len(fits) == 2:
+            rows = np.intersect1d(fits["left"][3], fits["right"][3], assume_unique=True)
+            if len(rows) < self.MIN_SHARED_ROWS:
+                return None, "insufficient_overlap"
+        else:
+            rows = next(iter(fits.values()))[3]
+
+        y = int(rows[-1])
+        if y < 0.60 * self.H:
+            return None, "too_distant"
+        half = self.half_lane_px_bottom * self._perspective_scale(y)
+        # Evaluate across the interval, including gaps between observed dashes.
+        interval = np.arange(max(f[1] for f in fits.values()), y + 1)
+        xs = {}
+        for side, (poly, lo, hi, _) in fits.items():
+            curve = poly(np.arange(lo, hi + 1))
+            if not np.isfinite(curve).all() or curve.min() < -0.5 or curve.max() >= self.W - 0.5:
+                return None, "invalid_curve"
+            xs[side] = poly(interval)
+            sign = -1 if side == "left" else 1
+            if sign * (xs[side][-1] - self.cam_center_x) < 0.12 * half:
+                return None, "wrong_side"
+
+        if len(fits) == 2:
+            width = xs["right"] - xs["left"]
+            end = min(f[2] for f in fits.values())
+            tail = np.arange(y, end + 1)
+            if width.min() <= 0 or np.any(fits["right"][0](tail) <= fits["left"][0](tail)):
+                return None, "crossing"
+            if not 0.5 <= width[-1] / (2 * half) <= 1.75:
+                return None, "implausible_width"
+            if width.max() > 1.25 * width[-1] or width.min() < 0.15 * width[-1]:
+                return None, "unstable_width"
+            centers = (xs["left"] + xs["right"]) / 2
+            radius = width[-1] / 4
+        else:
+            side = next(iter(fits))
+            sign = -1 if side == "left" else 1
+            line = xs[side]
+            # Reject a lone marking that heads sharply towards the optical axis.
+            if sign * (line[-1] - line[0]) < -0.35 * half:
+                return None, "reversed_boundary"
+            centers = line - sign * width_ratio * self._nominal_width(interval) / 2
+            radius = half * width_ratio / 2
+
+        center = float(centers[-1])
+        if abs(center - self.cam_center_x) > self.MAX_OFFSET_HALF_WIDTHS * half:
+            return None, "offset_limit"
+        if not self._valid_target(center, y, road):
+            return None, "unsupported_target"
+        # Require a short stretch of road around the centre path, not an isolated pixel.
+        near = interval[-self.MIN_FIT_ROWS:]
+        path = centers[-len(near):]
+        band = np.rint(path[:, None] + half * np.linspace(-.2, .2, 5)).astype(int)
+        inside = (band >= 0) & (band < self.W)
+        support = inside & (road[near[:, None], band.clip(0, self.W - 1)] > 0)
+        if np.mean(support.sum(axis=1) >= 3) < .70:
+            return None, "insufficient_road"
+        return (center, y, float(radius)), None
 
     def _perspective_scale(self, y):
         """Apparent width at row y relative to the bottom row (flat road: width grows linearly below the horizon)."""
-        return float(np.clip((y - self.horizon_y) / (self.H - 1 - self.horizon_y), 0.15, 1.0))
+        return float(self.geometry.perspective_scale(y))
 
-    def _fit_lane_line(self, contour, clean_lanes, lane_prob):
-        """Fits one lane line from its pixels, or returns None if the model is unsure about it or it isn't line-shaped."""
-        if contour is None:
-            return None
-        blob = np.zeros_like(clean_lanes)
-        cv2.drawContours(blob, [contour.reshape(-1, 1, 2)], -1, 1, thickness=-1)
-        blob &= clean_lanes
-        ys, xs = np.nonzero(blob)
-        if len(ys) == 0:
-            return None
-        if lane_prob is not None and float(lane_prob[ys, xs].mean()) < self.MIN_LINE_CONFIDENCE:
-            return None
-        # Fit through the centre of the line on each row: a contour outline has two x values per row,
-        # which a function x(y) cannot follow and which bends the quadratic into hooks
-        rows, inverse = np.unique(ys, return_inverse=True)
-        centres = np.bincount(inverse, weights=xs) / np.bincount(inverse)
-        return self._fit_points(centres, rows, self.MAX_FIT_RMS_PX)
+    # Pixel distances are in model content coordinates, before HUD mapping.
+    MIN_FRAGMENT_ROWS = 6
+    MAX_MISSING_ROWS = 34
+    MIN_COVERAGE = 0.55
+    MAX_ROW_WIDTH = 20
+    MAX_SIDE_HALF_WIDTHS = 2.5
+
+    def _fragments(self, mask, prob):
+        """Measure only original pixels. A gap may link fragments but has no votes."""
+        start = self.H // 2
+        roi = np.ascontiguousarray(mask[start:] > 0, dtype=np.uint8)
+        _, labels, stats, _ = cv2.connectedComponentsWithStats(roi, connectivity=8)
+        for idx, (x, y, w, h, _) in enumerate(stats[1:], 1):
+            if h < self.MIN_FRAGMENT_ROWS or w > 4 * h:
+                continue
+            dy, dx = np.nonzero(labels[y:y+h, x:x+w] == idx)
+            counts = np.bincount(dy)
+            if np.median(counts) > self.MAX_ROW_WIDTH:
+                continue
+            xs = x + np.bincount(dy, weights=dx) / counts
+            ys = np.arange(start + y, start + y + h)
+            # An 8-connected component has evidence on every intervening row.
+            if prob is not None:
+                confidence = prob[start + y + dy, x + dx].mean(dtype=np.float64)
+                if not np.isfinite(confidence) or confidence < self.MIN_LINE_CONFIDENCE:
+                    continue
+            yield ys, xs
+
+    @staticmethod
+    def _slope(xs):
+        # Average several samples at each end to reduce quantisation noise.
+        n = min(4, len(xs) // 2)
+        return (xs[-n:].mean() - xs[:n].mean()) / (len(xs) - n)
+
+    def _chains(self, fragments):
+        """Join mutually preferred, vertically disjoint dashes with compatible tangents."""
+        above, below = {}, {}
+        slopes = [(self._slope(x[:16]), self._slope(x[-16:])) for _, x in fragments]
+        starts = np.array([rows[0] for rows, _ in fragments])
+        for i, (ys, xs) in enumerate(fragments):
+            steps = starts - ys[-1]
+            for j in np.flatnonzero((steps > 0) & (steps <= self.MAX_MISSING_ROWS + 1)):
+                step = steps[j]
+                centres = fragments[j][1]
+                dx = centres[0] - xs[-1]
+                error = max(abs(dx - step * slopes[i][1]), abs(dx - step * slopes[j][0]))
+                if error > 4 + 0.22 * step or abs(slopes[i][1] - slopes[j][0]) > 0.65:
+                    continue
+                cost = error + 0.2 * step
+                below[i] = min(below.get(i, (np.inf,)), (cost, j))
+                above[j] = min(above.get(j, (np.inf,)), (cost, i))
+        links = {i: j for i, (_, j) in below.items() if above[j][1] == i}
+        for i in sorted(set(range(len(fragments))) - set(links.values())):
+            chain = [fragments[i]]
+            while i in links:
+                i = links[i]
+                chain.append(fragments[i])
+            yield chain
+
+    def _boundaries(self, mask, prob):
+        """Validate before ranking so a rejected near fragment cannot hide a usable line."""
+        best = {}
+        fragments = list(self._fragments(mask, prob))
+        for chain in self._chains(fragments):
+            # Preserve standalone lines when a proposed join spoils the fit.
+            candidates = [tuple(map(np.concatenate, zip(*chain)))] if len(chain) > 1 else []
+            candidates.extend(chain)
+            for index, (rows, centres) in enumerate(candidates):
+                span = rows[-1] - rows[0] + 1
+                if len(rows) < self.MIN_FIT_ROWS or len(rows) < self.MIN_COVERAGE * span:
+                    continue
+                fit = self._fit_points(centres, rows, self.MAX_FIT_RMS_PX)
+                if fit is None:
+                    continue
+                near = float(np.median(centres[-10:]))
+                side = "left" if near < self.cam_center_x else "right"
+                # Compare apparent distances at a common scale. Prefer longer
+                # support and penalize lines ending high in the image.
+                distance = abs(near - self.cam_center_x) / self._perspective_scale(rows[-1])
+                # An adjacent lane's outer marking is about three half-widths away.
+                if distance > self.MAX_SIDE_HALF_WIDTHS * self.half_lane_px_bottom:
+                    continue
+                rank = (distance + self.H - rows[-1] - 0.5 * len(rows), -len(rows), near)
+                if side not in best or rank < best[side][0]:
+                    best[side] = rank, (*fit, rows)
+                if index == 0 and len(chain) > 1:
+                    break
+        if len(best) == 2:
+            first = max(fit[1] for _, fit in best.values())
+            last = min(fit[2] for _, fit in best.values())
+            if first > last:
+                # No common measurement row. Keep the better supported candidate.
+                side = min(best, key=lambda s: best[s][0])
+                return {side: best[side][1]}
+        return {side: value[1] for side, value in best.items()}
 
     def _fit_points(self, xs, ys, max_rms):
         """
@@ -174,61 +419,88 @@ class TrajectoryEngine:
                 return poly, int(ys.min()), int(ys.max())
         return None
 
-    def _nearest_lines(self, lines):
-        """Returns (left, right): per side, the line whose bottom-most points lie closest to the camera centre."""
-        best = {"left": (None, np.inf), "right": (None, np.inf)}
-        for line in lines:
-            bottom = line[line[:, 1] >= line[:, 1].max() - 10]   # points within 10 px of the line's lowest row
-            near_x = float(bottom[:, 0].mean())
-            side = "left" if near_x < self.cam_center_x else "right"
-            dist = abs(near_x - self.cam_center_x)
-            if dist < best[side][1]:
-                best[side] = (line, dist)
-        return best["left"][0], best["right"][0]
-
     def _set_offset(self, traj_data):
-        """Lateral offset, direction and display clamp from traj_data['lane_center_x'] measured at traj_data['ref_y']."""
+        """Report only validated offsets at the measurement row."""
         center_x = traj_data["lane_center_x"]
         offset_px = center_x - self.cam_center_x
-        # cm per pixel grows towards the horizon; the 1.5 cm/px calibration holds at the bottom row
         scale = self._perspective_scale(traj_data.get("ref_y", self.H - 1))
-        # Calculate cm and strictly cap the maximum logical offset (~4.5 meters)
-        traj_data["offset_cm"] = float(np.clip(abs(offset_px * self.cm_per_pixel / scale), 0.0, 450.0))
-        # Deadzone of ~15 cm before declaring a side
-        if traj_data["offset_cm"] > 15 and offset_px > 0:
-            traj_data["direction"] = "RIGHT"
-        elif traj_data["offset_cm"] > 15:
-            traj_data["direction"] = "LEFT"
-        else:
-            traj_data["direction"] = "CENTER"
-        traj_data["lane_center_x"] = float(np.clip(center_x, 0, self.W))
+        normalized = float(offset_px / scale / self.half_lane_px_bottom)
+        direction = ("CENTER" if in_center_band(normalized)
+                     else "RIGHT" if normalized > 0 else "LEFT")
+        traj_data.update(offset_px=float(offset_px), offset_normalized=normalized, direction=direction)
+        if traj_data["mode"] != "LANE_GUIDANCE":
+            source = "ego_centroid" if traj_data["mode"] == "EGO_LANE_FALLBACK" else "road_centroid"
+            traj_data.update(offset_source=source, offset_unavailable_reason="region_centroid")
         return traj_data
 
-    def _smooth(self, traj_data, component=None):
+    def _estimate_lane_offset(self, data, fits, row):
+        """Estimate the displayed target displacement only after guidance is final."""
+        source = data["width_source"]
+        data["offset_source"] = source
+        if not self.geometry.measurable(row):
+            data["offset_unavailable_reason"] = "outside_measurement_region"
+            return
+        nominal = float(self._nominal_width(row))
+        if source == "paired":
+            width = float(fits["right"][0](row) - fits["left"][0](row))
+            ratio = data["width_ratio"]
+            if ratio is None or abs(width / nominal - ratio) > .15 * ratio:
+                data["offset_unavailable_reason"] = "unstable_pair"
+                return
+        elif source == "recent_pair":
+            if self._width_track is None or not self._width_track.get("measurable", False):
+                data["offset_unavailable_reason"] = "unmeasurable_prior_pair"
+                return
+            width = nominal * data["width_ratio"]
+        elif source == "nominal":
+            width = nominal
+        else:
+            # Mask edges can recover an image target but do not measure a lane.
+            data["offset_unavailable_reason"] = "region_edges"
+            return
+        estimate = abs(data["offset_px"]) / width * self.camera_geometry.nominal_lane_width_cm
+        if not np.isfinite(estimate):
+            data["offset_unavailable_reason"] = "invalid_scale"
+            return
+        data.update(measurement_width_px=width, offset_cm=estimate, offset_unavailable_reason=None)
+
+    def _smooth(self, traj_data, component, *, lane_radius=None):
         """Exponential moving average of the lane-centre offset across video frames."""
+        scale = self._perspective_scale(traj_data["ref_y"])
+        offset_bottom = (traj_data["lane_center_x"] - self.cam_center_x) / scale
+        if self.temporal and not self._transition.accept(
+                traj_data["mode"], offset_bottom / self.half_lane_px_bottom):
+            return self._withhold(traj_data, "pending_transition", pending=True)
         if self._ema_mode != traj_data["mode"]:
-            self.reset()
+            self._ema_offset = None
             self._ema_mode = traj_data["mode"]
         a = self.ema_alpha
         if a > 0:
             # Smooth the centre expressed at the bottom-row scale, so frames measured at different rows mix fairly
-            scale = self._perspective_scale(traj_data.get("ref_y", self.H - 1))
-            offset_bottom = (traj_data["lane_center_x"] - self.cam_center_x) / scale
             if self._ema_offset is not None:
                 blended = a * offset_bottom + (1 - a) * self._ema_offset
                 # A previous frame must never move a validated target into a hole or outside the mask.
-                if component is None or self._valid_target(self.cam_center_x + blended * scale,
-                                                            traj_data["ref_y"], component):
+                candidate = self.cam_center_x + blended * scale
+                within_lane = lane_radius is None or (
+                    abs(candidate - traj_data["lane_center_x"]) <= lane_radius
+                    and abs(blended) <= self.MAX_OFFSET_HALF_WIDTHS * self.half_lane_px_bottom
+                )
+                if within_lane and self._valid_target(candidate, traj_data["ref_y"], component):
                     offset_bottom = blended
+                    traj_data["lane_center_x"] = candidate
             self._ema_offset = offset_bottom
-            traj_data["lane_center_x"] = self.cam_center_x + offset_bottom * scale
+        if self.temporal:
+            # The next proposal must agree with what the HUD actually displayed.
+            self._transition.last = (traj_data["mode"], offset_bottom / self.half_lane_px_bottom)
         return self._set_offset(traj_data)
 
     def _valid_target(self, x, y, component):
         displacement = abs(x - self.cam_center_x)
-        return (0 <= round(x) < self.W and component[round(y), round(x)]
+        return (np.isfinite(x) and np.isfinite(y)
+                and 0 <= x <= self.W - 1 and 0 <= y <= self.H - 1 and component[round(y), round(x)]
                 and displacement <= self.fallback_policy.max_displacement * self.W
-                and displacement * self.cm_per_pixel / self._perspective_scale(y) < 450)
+                and displacement <= self.MAX_CORRIDOR_HALF_WIDTHS * self.half_lane_px_bottom
+                * self._perspective_scale(y))
 
     def _fallback(self, drivable_mask, ego_mask, traj_data):
         """Validate each candidate independently. Keep segmentation visible on abstention."""
@@ -238,15 +510,18 @@ class TrajectoryEngine:
                                  ("road", drivable_mask, "UNMARKED_CORRIDOR_FALLBACK")):
             if mask is None:
                 continue
-            component, center, reason = self.fallback_policy.select(mask)
+            component, center, reason = self.fallback_policy.select(mask, center_x=self.cam_center_x)
             if reason is None and not self._valid_target(*center, component):
                 reason = "offset_limit"
             if reason is not None:
                 traj_data["fallback_rejections"][head] = reason
                 continue
+            support, veto = self._corridor(drivable_mask, *center)
+            if veto:
+                return self._withhold(traj_data, veto)
             traj_data.update(mode=mode, lane_center_x=center[0], ref_y=center[1])
             self._draw_region_edges(component, traj_data)
-            return self._smooth(traj_data, component)
+            return self._smooth(traj_data, component & support)
 
         self.reset()
         if np.any(drivable_mask):

@@ -144,10 +144,28 @@ class InferenceThresholdTests(unittest.TestCase):
         self.assertTrue(endpoints.lane_mask.all() and endpoints.raw_ego_mask.all())
         self.assertFalse(endpoints.road_mask.any() or endpoints.constrained_ego_mask.any())
 
-    def test_only_opted_in_hud_and_trajectory_receive_constrained_ego(self):
+    def test_ego_default_and_opt_out(self):
+        self.assertTrue(self.pipeline().use_ego)
+        for arch in ("v1", "v2", "base"):
+            self.assertFalse(self.pipeline(arch).use_ego)
+        self.assertFalse(self.pipeline(use_ego=False).use_ego)
+        for flags, expected in [([],None), (["--no-ego"],False), (["--use-ego"],True)]:
+            args = run_pipeline.parse_args(["--mode","eval",*flags])
+            with patch.object(run_pipeline, "parse_args", return_value=args), \
+                    patch.object(run_pipeline, "run_command") as launch, contextlib.redirect_stdout(io.StringIO()):
+                run_pipeline.main()
+            hud = next(c.args[1] for c in launch.call_args_list if "infer.py" in str(c.args[1]))
+            with patch.object(infer,"run_batch_inference") as run:
+                infer.main(hud[2:])
+            self.assertIs(run.call_args.kwargs["use_ego"], expected)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            run_pipeline.parse_args(["--use-ego","--no-ego"])
+
+    def test_only_enabled_hud_and_trajectory_receive_constrained_ego(self):
         for arch, enabled in (("v2lf", False), ("v2lf", True), ("v1", True), ("base", True)):
             engine = self.pipeline(arch, use_ego=enabled, road_thresh=.4, lane_thresh=.8)
-            with patch.object(engine.trajectory_engine, "process_frame", return_value={}) as process, \
+            with patch.object(engine.trajectory_engine, "process_frame",
+                              return_value={"mode": "NO_DETECTION", "offset_cm": None}) as process, \
                     patch.object(engine.hud_visualizer, "draw_hud", return_value=self.frame) as draw:
                 pred = engine.predict(self.frame)
                 process.assert_not_called()
@@ -166,6 +184,7 @@ class InferenceThresholdTests(unittest.TestCase):
                 expected = pred.constrained_ego_mask if enabled else None
                 self.assertIs(process.call_args.args[2], expected)
                 self.assertIs(draw.call_args.kwargs["ego_mask"], expected)
+                self.assertEqual(draw.call_args.args[3]["offset_status"], "unavailable")
                 self.assertIs(process.call_args.kwargs["lane_prob"], pred.lane_prob)
                 self.assertEqual(engine.trajectory_engine.MIN_LINE_CONFIDENCE, .7)
 
@@ -184,7 +203,8 @@ class InferenceThresholdTests(unittest.TestCase):
 
     def test_wrapper_forwards_thresholds_to_images_and_video_only(self):
         flags = ["--road-thresh", "0.4", "--lane-thresh", "0.8", "--ego-thresh", "0.3", "--use-ego",
-                 "--resize-mode", "stretch"]
+                 "--resize-mode", "stretch", "--camera-geometry",
+                 str(Path(__file__).parents[1] / "camera_geometry.example.json")]
         for extra, target in (([], "run_batch_inference"),
                               (["--video", "a clip.mp4", "--smooth", "0.7"], "run_video_inference")):
             args = run_pipeline.parse_args(["--mode", "eval", *flags, *extra])
@@ -201,6 +221,7 @@ class InferenceThresholdTests(unittest.TestCase):
             self.assertEqual((kwargs["road_thresh"], kwargs["lane_thresh"], kwargs["ego_thresh"]), (.4, .8, .3))
             self.assertTrue(kwargs["use_ego"])
             self.assertEqual(kwargs["resize_mode"], "stretch")
+            self.assertEqual(kwargs["camera_geometry"], infer.CameraGeometry())
             if extra:
                 self.assertEqual(kwargs["ema_alpha"], 0.7)
 
