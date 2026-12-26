@@ -29,6 +29,7 @@ from src.utils.inference_options import (DEFAULT_RESIZE, DEFAULT_SMOOTHING, DEFA
                                          add_inference_arguments, positive_samples, validate_smoothing,
                                          validate_threshold)
 from src.utils.split_data import ROOT as DATA_ROOT, SIZE
+from src.utils.inference_input import prepare_rgb, prepare_tensor, transfer
 
 
 @dataclass(frozen=True)
@@ -98,9 +99,12 @@ class HUDVisualizer:
 
 class ADASInferencePipeline:
     """Executes end-to-end model inference, trajectory post-processing, and HUD generation."""
+    profile = None
+
     def __init__(self, weights_path=None, device=None, lane_thresh=DEFAULT_THRESHOLD, ema_alpha=0.0,
                  use_ego=None, arch="auto", *, road_thresh=DEFAULT_THRESHOLD, ego_thresh=DEFAULT_THRESHOLD,
-                 resize_mode=DEFAULT_RESIZE, fallback_policy=None, temporal=None, camera_geometry=None):
+                 resize_mode=DEFAULT_RESIZE, fallback_policy=None, temporal=None, camera_geometry=None,
+                 warmup=10, metadata=None):
         if resize_mode not in RESIZE_MODES:
             raise ValueError(f"Unknown resize mode {resize_mode!r}")
         ema_alpha = validate_smoothing(ema_alpha)
@@ -110,7 +114,8 @@ class ADASInferencePipeline:
         self.ego_thresh = validate_threshold(ego_thresh)
         self.device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
         print(f"Initializing ADAS pipeline on {self.device} (FP32)")
-        self.model, self.arch = load_model(arch, weights_path, self.device)
+        opts = {} if metadata is None else {"metadata": metadata}
+        self.model, self.arch = load_model(arch, weights_path, self.device, **opts)
         self.use_ego = self.arch == "v2lf" if use_ego is None else use_ego
         ego_mode = "road-constrained" if self.use_ego else "off"
         if self.arch in ("v1", "base"):
@@ -122,7 +127,7 @@ class ADASInferencePipeline:
         # Warm up the same precision and kernels used for measured frames.
         with torch.inference_mode(), fp32_evaluation(self.device):
             dummy = torch.zeros(1, 3, SIZE[1], SIZE[0], device=self.device, dtype=torch.float32)
-            for _ in range(10):
+            for _ in range(warmup):
                 outputs = self.model(dummy)
             check_logits(outputs, "inference warm-up")
         self._sync()
@@ -145,10 +150,8 @@ class ADASInferencePipeline:
     @torch.inference_mode()
     def predict(self, bgr_image) -> SegmentationPrediction:
         """Predict all available heads without rendering or advancing trajectory smoothing."""
-        geometry = FrameGeometry.for_frame(bgr_image, self.resize_mode)
-        rgb = cv2.cvtColor(bgr_image, cv2.COLOR_BGR2RGB)
-        image = self.transform(image=geometry.prepare(rgb))["image"]
-        tensor_img = image.unsqueeze(0).contiguous().to(self.device, dtype=torch.float32)
+        geometry, rgb = prepare_rgb(bgr_image, self.resize_mode)
+        tensor_img = transfer(prepare_tensor(rgb, self.transform), self.device)
 
         with fp32_evaluation(self.device):
             self._sync()
@@ -156,6 +159,8 @@ class ADASInferencePipeline:
             outputs = self.model(tensor_img)
             self._sync()
             inference_time = time.perf_counter() - start_time
+            if self.profile:
+                self.profile.forward(start_time, inference_time)
             check_logits(outputs, "inference frame")
         fps = 1.0 / max(inference_time, 1e-5)
 
@@ -181,8 +186,13 @@ class ADASInferencePipeline:
             constrained_ego_mask=constrained_ego_mask, fps=fps, geometry=geometry,
         )
 
-    def process_image(self, bgr_image):
+    def analyze(self, bgr_image):
+        """Advance guidance once, without preparing display masks or rendering."""
+        if self.profile:
+            self.profile.begin()
         prediction = self.predict(bgr_image)
+        if self.profile:
+            self.profile.mark("segmentation")
         geometry = prediction.geometry
         engine = self.trajectory_engine
         if geometry.content_size != (engine.W, engine.H):
@@ -190,16 +200,33 @@ class ADASInferencePipeline:
                                                       fallback_policy=engine.fallback_policy, temporal=engine.temporal,
                                                       camera_geometry=engine.camera_geometry)
         ego_mask = prediction.constrained_ego_mask if self.use_ego else None
+        if self.profile:
+            self.profile.observe(self.trajectory_engine)
         fitted = self.trajectory_engine.process_frame(
             geometry.content(prediction.road_mask), geometry.content(prediction.lane_mask),
             geometry.content(ego_mask), lane_prob=geometry.content(prediction.lane_prob)
         )
+        if self.profile:
+            self.profile.mark("trajectory")
         trajectory_data = geometry.source_trajectory(fitted)
         trajectory_data.update(guidance_status(trajectory_data))
+        if self.profile:
+            self.profile.mark("guidance_mapping")
+        return prediction, trajectory_data
+
+    def process_image(self, bgr_image):
+        prediction, trajectory_data = self.analyze(bgr_image)
+        geometry = prediction.geometry
+        road = geometry.source_mask(prediction.road_mask)
+        lane = geometry.source_mask(prediction.lane_mask)
+        ego = geometry.source_mask(prediction.constrained_ego_mask if self.use_ego else None)
+        if self.profile:
+            self.profile.mark("mask_mapping")
         hud_frame = self.hud_visualizer.draw_hud(
-            bgr_image, geometry.source_mask(prediction.road_mask), geometry.source_mask(prediction.lane_mask),
-            trajectory_data, fps=prediction.fps, ego_mask=geometry.source_mask(ego_mask)
+            bgr_image, road, lane, trajectory_data, fps=prediction.fps, ego_mask=ego
         )
+        if self.profile:
+            self.profile.mark("hud")
         return hud_frame, trajectory_data, prediction.fps
 
 
@@ -264,54 +291,85 @@ def run_video_inference(video_path, output_path, weights_path=None, lane_thresh=
         raise ValueError("Video output must be an .mp4 file")
     ema_alpha = validate_smoothing(ema_alpha)
 
-    count, elapsed_ms, modes = 0, 0.0, Counter()
+    def create_pipeline():
+        return ADASInferencePipeline(
+            weights_path=weights_path, ema_alpha=ema_alpha, temporal=True, use_ego=use_ego,
+            arch=arch, road_thresh=road_thresh, lane_thresh=lane_thresh, ego_thresh=ego_thresh,
+            resize_mode=resize_mode, camera_geometry=camera_geometry,
+        )
+
     with staged_output(target) as staged:
-        cap = cv2.VideoCapture(str(source))
-        try:
-            if not cap.isOpened():
-                raise OSError(f"Could not open video '{source}'")
-            fps_in = video_rate(cap, source)
-            expected = cap.get(cv2.CAP_PROP_FRAME_COUNT)
-            ok, frame = cap.read()
-            if not ok or frame is None:
-                raise OSError(f"No decodable frames in '{source}'")
-            validate_frame(frame)
-            size = frame.shape[:2][::-1]
-            if any(n % 2 for n in size):
-                raise ValueError(f"MP4 requires even frame dimensions to avoid cropping, got {size}")
-            pipeline = ADASInferencePipeline(weights_path=weights_path, ema_alpha=ema_alpha, temporal=True,
-                                             use_ego=use_ego, arch=arch, road_thresh=road_thresh,
-                                             lane_thresh=lane_thresh, ego_thresh=ego_thresh, resize_mode=resize_mode,
-                                             camera_geometry=camera_geometry)
-            writer = cv2.VideoWriter(str(staged), cv2.VideoWriter_fourcc(*"mp4v"), fps_in, size)
-            try:
-                if not writer.isOpened():
-                    raise OSError(f"Could not open video writer for '{target}'")
-                while ok:
-                    validate_frame(frame)
-                    if frame.shape[:2][::-1] != size:
-                        raise ValueError(f"Frame size changed at frame {count + 1} in '{source}'")
-                    annotated, data, fps = pipeline.process_image(frame)
-                    validate_frame(annotated)
-                    if annotated.shape != frame.shape:
-                        raise ValueError(f"HUD size changed at frame {count + 1}")
-                    writer.write(annotated)
-                    elapsed_ms += 1000.0 / fps
-                    modes[data["mode"]] += 1
-                    count += 1
-                    ok, frame = cap.read()
-                if math.isfinite(expected) and expected > 0 and count != round(expected):
-                    raise OSError(f"Decoded {count} frames from '{source}', expected {expected:g}")
-            finally:
-                writer.release()
-        finally:
-            cap.release()
+        count, elapsed_ms, modes, size, fps_in = process_stream(source, create_pipeline, staged)
         verify_video(staged, size, fps_in, count)
 
     mean_ms = elapsed_ms / count
     print(f"{count} frames | model-only latency {mean_ms:.2f} ms/frame (~{1000.0 / mean_ms:.0f} FPS)")
     print("Modes: " + ", ".join(f"{m} {n}" for m, n in modes.items()))
     print(f"Annotated video saved to '{target}'")
+
+
+def process_stream(source, create_pipeline, staged=None, *, headless=False, profile=None):
+    """Shared sequential decoder and optional MP4 writer. Caller verifies after release."""
+    count, elapsed_ms, modes = 0, 0.0, Counter()
+    cap = cv2.VideoCapture(str(source))
+    writer = None
+    try:
+        if not cap.isOpened():
+            raise OSError(f"Could not open video '{source}'")
+        fps_in = video_rate(cap, source)
+        expected = cap.get(cv2.CAP_PROP_FRAME_COUNT)
+        while True:
+            frame_start = time.perf_counter()
+            ok, frame = cap.read()
+            decode = time.perf_counter() - frame_start
+            if not ok or frame is None:
+                if not count:
+                    raise OSError(f"No decodable frames in '{source}'")
+                if ok:
+                    raise OSError(f"Invalid frame {count + 1} in '{source}'")
+                break
+            validate_frame(frame)
+            if not count:
+                size = frame.shape[:2][::-1]
+                if staged is not None and any(n % 2 for n in size):
+                    raise ValueError(f"MP4 requires even frame dimensions to avoid cropping, got {size}")
+                pipeline = create_pipeline()
+                if staged is not None:
+                    writer = cv2.VideoWriter(str(staged), cv2.VideoWriter_fourcc(*"mp4v"), fps_in, size)
+                    if not writer.isOpened():
+                        raise OSError(f"Could not open video writer for '{staged}'")
+            if frame.shape[:2][::-1] != size:
+                raise ValueError(f"Frame size changed at frame {count + 1} in '{source}'")
+            if headless:
+                prediction, data = pipeline.analyze(frame)
+                fps = prediction.fps
+            else:
+                annotated, data, fps = pipeline.process_image(frame)
+                validate_frame(annotated)
+                if annotated.shape != frame.shape:
+                    raise ValueError(f"HUD size changed at frame {count + 1}")
+            if writer is not None:
+                start = time.perf_counter()
+                writer.write(annotated)
+                if profile:
+                    profile.mark("write", start)
+            if profile:
+                profile.finish(data, decode, time.perf_counter() - frame_start)
+            elapsed_ms += 1000.0 / fps
+            modes[data["mode"]] += 1
+            count += 1
+        if math.isfinite(expected) and expected > 0 and count != round(expected):
+            raise OSError(f"Decoded {count} frames from '{source}', expected {expected:g}")
+    finally:
+        try:
+            if writer is not None:
+                start = time.perf_counter()
+                writer.release()
+                if profile:
+                    profile.finalize_ms = 1000 * (time.perf_counter() - start)
+        finally:
+            cap.release()
+    return count, elapsed_ms, modes, size, fps_in
 
 
 def main(argv=None):

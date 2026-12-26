@@ -250,7 +250,11 @@ def main():
     # Step 5: Hardware Profiling & Evaluation
     # -------------------------------------------------------------
     if args.mode in ("demo", "eval", "train", "full"):
-        run_command("5a. Hardware Benchmark & TFLOPS", f"{py} twin/src/benchmark.py")
+        benchmark_cmd = [sys.executable, "twin/src/benchmark.py", "--arch", args.arch,
+                         "--weights", args.weights, "--resize-mode", args.resize_mode]
+        if args.video is not None:
+            benchmark_cmd.extend(["--video", args.video])
+        run_command("5a. Checkpoint preprocessing and FP32 forward benchmark", benchmark_cmd)
 
         if args.mode in ("eval", "train", "full") and not args.skip_eval:
             eval_cmd = [sys.executable, "twin/src/evaluate.py", "--arch", args.arch, "--weights", args.weights,

@@ -35,9 +35,9 @@ class FrameGeometry:
         return cls((w, h), (width, height), padding, mode)
 
     def prepare(self, rgb):
-        """Leave the direct resize to the shared validation transform when no padding is needed."""
+        """Finish all spatial operations before normalization, including direct resize."""
         if self.content_size == SIZE:
-            return rgb
+            return rgb if self.source_size == SIZE else cv2.resize(rgb, SIZE, interpolation=cv2.INTER_LINEAR)
         left, top, right, bottom = self.padding
         resized = cv2.resize(rgb, self.content_size, interpolation=cv2.INTER_LINEAR)
         return cv2.copyMakeBorder(resized, top, bottom, left, right, cv2.BORDER_CONSTANT, value=(114, 114, 114))

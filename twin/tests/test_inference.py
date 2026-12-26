@@ -42,10 +42,14 @@ class InferenceWeightsTests(unittest.TestCase):
                     patch.object(run_pipeline, "run_command") as launch, contextlib.redirect_stdout(io.StringIO()):
                 run_pipeline.main()
             commands = [c.args[1] for c in launch.call_args_list if "--weights" in c.args[1]]
-            self.assertEqual(len(commands), 2 if args.mode == "eval" else 1)
+            self.assertEqual(len(commands), 3 if args.mode == "eval" else 2)
+            self.assertEqual(commands[0][1], "twin/src/benchmark.py")
+            self.assertEqual(commands[0][commands[0].index("--arch")+1], args.arch)
+            self.assertEqual(commands[0][commands[0].index("--resize-mode")+1], args.resize_mode)
             for cmd in commands:
                 self.assertEqual(Path(cmd[cmd.index("--weights") + 1]), expected)
             if args.video:
+                self.assertIn(args.video, commands[0])
                 self.assertIn(args.video, commands[-1])
 
     def test_metadata_and_legacy_data_parallel_weights(self):
@@ -211,7 +215,9 @@ class InferenceThresholdTests(unittest.TestCase):
             with patch.object(run_pipeline, "parse_args", return_value=args), \
                     patch.object(run_pipeline, "run_command") as launch, contextlib.redirect_stdout(io.StringIO()):
                 run_pipeline.main()
-            evaluation, hud = [call.args[1] for call in launch.call_args_list if "--weights" in call.args[1]]
+            benchmark, evaluation, hud = [call.args[1] for call in launch.call_args_list if "--weights" in call.args[1]]
+            self.assertEqual(benchmark[benchmark.index("--resize-mode")+1], "stretch")
+            self.assertNotIn("--camera-geometry", benchmark)
             for flag in flags:
                 if flag.startswith("--"):
                     self.assertNotIn(flag, evaluation)

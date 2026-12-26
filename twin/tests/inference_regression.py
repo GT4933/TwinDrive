@@ -293,6 +293,9 @@ class ExperimentA(unittest.TestCase):
             log = self.cli("run_pipeline.py", "--mode", "demo", "--video", clip, "--output-dir", root,
                            "--smooth", "0.65", "--use-ego")
             self.assertIn("PIPELINE COMPLETE [SUCCESS]", log)
+            self.assertIn("8 real inputs | letterbox", log)
+            self.assertIn("Sustained model only", log)
+            self.assertIn(CHECKPOINT_SHA, log)
             self.assertIn("8 frames", log)
             self.assertIn("HUD/fallback ego road-constrained | resize letterbox", log)
             self.assertEqual(before, digest(clip))

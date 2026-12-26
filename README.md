@@ -81,7 +81,7 @@ TwinDrive/
 │       │   ├── split_data.py / check_processed.py   split membership, conversion and validation
 │       ├── train.py                 training (CLI)
 │       ├── evaluate.py              shared evaluator for v1 / v2 / v2lf / base
-│       ├── benchmark.py             params, GMACs/GFLOPs, and synchronised GPU latency & TFLOPS
+│       ├── benchmark.py             checkpoint timings and optional architecture comparison
 │       ├── infer.py                 images / video -> HUD
 │       └── postprocess/trajectory.py  lane-boundary fitting + lateral offset
 ├── datasets/                    (not in git) BDD100K images and labels
@@ -312,11 +312,25 @@ python -B -m unittest -v twin.tests.inference_regression
 
 The second command checks the checkpoint and manifest hashes before inference. It expects the reference CUDA environment for exact numeric comparisons, exercises CPU inference separately and runs the full `demo` wrapper including its benchmark. Generated test media go into temporary directories. See the [I7 results and limitations](docs/g3_inference_regression.md).
 
-### Size, GFLOPs, and speed of every architecture
+### Benchmarking
+
+From project, the default benchmark loads Experiment A. It uses 64 evenly spaced validation images, batch one, 10 warm-up forwards and three blocks of 50 device-resident forwards. The wrapper forwards its selected architecture, weights, resize mode and optional video to the checkpoint benchmark.
+
 ```bash
 python twin/src/benchmark.py
+python twin/src/benchmark.py --weights twin/weights_v2lf_run_baseline_g3_lane_v1_seed42/best_model.pth
+python twin/src/benchmark.py --mode architecture
 ```
-Measures parameters, conv GMACs, conv GFLOPs, total floating-point operations (`all GFLOPs` via `FlopCounterMode`), synchronized GPU latency, and sustained TFLOPS throughput.
+
+Use `--report path/to/new.json` for per-frame stage timings, environment, checkpoint identity and sustained throughput. Use `--source` for an image or folder, or `--video` for the first consecutive frames. Set `--samples 658` to use the full local primary validation split. Architecture mode retains synthetic size, operation counts and model throughput for all four architectures. Neither FPS metric includes the HUD or video encoding. See [B1–B3 timing definitions and results](docs/g3_benchmark_b1_b3.md).
+
+For [trajectory, HUD and complete video timings](docs/g3_benchmark_b4_b5.md), run the following command with a local clip. Pipeline mode reads the entire clip three times, resets guidance between passes and verifies a temporary MP4. Choose a new report filename for each run.
+
+```powershell
+python twin/src/benchmark.py --mode pipeline --video outputs/r345/challenge.mp4 --report outputs/benchmarks/pipeline_A.json
+```
+
+Checkpoint and pipeline reports include [median, P95 and P99 latency and memory traces](docs/g3_benchmark_b6_b7.md). Pipeline reports also count frames that exceed the source frame interval. The terminal shows sampled process and system memory peaks alongside CUDA device usage and PyTorch allocator peaks when available.
 
 ---
 
