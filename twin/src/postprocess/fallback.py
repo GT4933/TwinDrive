@@ -91,7 +91,8 @@ class FallbackPolicy:
         if center_x is None:
             center_x = w // 2
         start = int(.55 * h)
-        count, labels, stats, _ = cv2.connectedComponentsWithStats(mask.astype(np.uint8), connectivity=8)
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(
+            mask.view(np.uint8) if mask.dtype == np.bool_ else mask.astype(np.uint8, copy=False), connectivity=8)
         if count <= 1:
             return None, None, "empty"
         component = labels == (1 + np.argmax(stats[1:, cv2.CC_STAT_AREA]))
@@ -102,28 +103,32 @@ class FallbackPolicy:
         if area < self.min_component_share * np.count_nonzero(mask[start:]):
             return None, None, "fragmented"
 
-        ys, xs = np.nonzero(near)
-        x, y = float(xs.mean()), float(ys.mean() + start)
+        # Same integer coordinate sums without materializing two arrays per pixel.
+        moments = cv2.moments(near.view(np.uint8))
+        x, y = moments["m10"] / area, moments["m01"] / area + start
         if not component[round(y), round(x)]:
             return None, None, "unsupported_centroid"
         if abs(x - center_x) > self.max_displacement * w:
             return None, None, "displaced"
 
         # Measure span and fill separately so a gap between branches does not count as road.
-        rows = near[ys[0]:ys[-1] + 1]
+        counts = np.count_nonzero(near, axis=1)
+        occupied = np.flatnonzero(counts)
+        extent = slice(occupied[0], occupied[-1]+1)
+        rows = near[extent]
         min_rows = max(2, ceil(h * self.min_height))
         if len(rows) < min_rows:
             return None, None, "short"
         spans = w - rows.argmax(axis=1) - rows[:, ::-1].argmax(axis=1)
         if not self.min_width * w <= np.median(spans) <= self.max_width * w:
             return None, None, "width"
-        if rows.sum() < self.min_row_fill * spans.sum():
+        if area < self.min_row_fill * spans.sum():
             return None, None, "gaps"
         # Allow a curved or slightly off-axis corridor to cross a band around the optical axis.
         radius = ceil(w * self.center_half_width)
         axis = round(center_x)
         band = rows[:, max(0, axis - radius):axis + radius + 1]
-        supported = (band.mean(axis=1) >= .25) & (rows.sum(axis=1) >= self.min_width * w)
+        supported = (band.mean(axis=1) >= .25) & (counts[extent] >= self.min_width * w)
         breaks = np.flatnonzero(~np.r_[False, supported, False])
         if np.diff(breaks).max() - 1 < min_rows:
             return None, None, "center_support"

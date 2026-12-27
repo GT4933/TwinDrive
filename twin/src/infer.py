@@ -52,26 +52,30 @@ class HUDVisualizer:
     """Renders semi-transparent drivable area, dynamic trajectory lines, and live telemetry text."""
     def __init__(self, alpha=0.45):
         self.alpha = alpha
+        self._green = None
+
+    @staticmethod
+    def _mask(mask):
+        return mask if mask.dtype == np.uint8 else np.greater(mask, 0, out=np.empty(mask.shape, np.uint8))
 
     def draw_hud(self, frame, drivable_mask, lane_mask, trajectory_data, fps=0.0, ego_mask=None):
-        height, width, _ = frame.shape
         overlay = frame.copy()
+        # Preserve OpenCV's half-integer rounding for the variable road alpha.
+        # Only the immutable color is reused. The returned frame owns its pixels.
+        road = self._mask(drivable_mask)
+        x, y, w, h = cv2.boundingRect(road)
+        if w and h:
+            if self._green is None or self._green.shape != frame.shape:
+                self._green = np.full(frame.shape, (0, 210, 80), dtype=np.uint8)
+            roi = np.s_[y:y+h, x:x+w]
+            tinted = cv2.addWeighted(self._green[roi], self.alpha, frame[roi], 1., 0)
+            cv2.copyTo(tinted, road[roi], overlay[roi])
 
-        # 1. Semi-transparent Emerald Green overlay for drivable area corridor
-        green_mask = np.zeros_like(frame)
-        green_mask[drivable_mask > 0] = [0, 210, 80]  # BGR Emerald Green
-        cv2.addWeighted(green_mask, self.alpha, overlay, 1.0, 0, overlay)
-
-        # 1b. Blue tint over the predicted ego lane (v2 models only)
+        # For uint8 BGR these fixed tints are exact saturating increments:
+        # 0.5 * (200,90,0) and 0.75 * (0,0,255), rounded to the nearest byte.
         if ego_mask is not None:
-            ego_overlay = np.zeros_like(frame)
-            ego_overlay[ego_mask > 0] = [200, 90, 0]  # BGR Blue
-            cv2.addWeighted(ego_overlay, 0.5, overlay, 1.0, 0, overlay)
-
-        # 2. Distinct Red/Magenta overlay for segmented lane markings
-        lane_overlay = np.zeros_like(frame)
-        lane_overlay[lane_mask > 0] = [0, 0, 255]  # BGR Red
-        cv2.addWeighted(lane_overlay, 0.75, overlay, 1.0, 0, overlay)
+            cv2.add(overlay, (100, 45, 0), dst=overlay, mask=self._mask(ego_mask))
+        cv2.add(overlay, (0, 0, 191), dst=overlay, mask=self._mask(lane_mask))
 
         # 3. Draw fitted trajectory polynomial curves
         left_x, left_y = trajectory_data["left_x"], trajectory_data["left_y"]

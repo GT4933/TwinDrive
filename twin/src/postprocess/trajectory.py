@@ -44,6 +44,7 @@ class TrajectoryEngine:
         self._transition = TransitionGuard(legacy=self.legacy_v3)
         self._lane_candidate = None
         self._width_track = None
+        self._selections = None
 
     # A fitted boundary is only used (and drawn) when the model is confident about the line's pixels and the
     # curve actually follows them. Otherwise that side is treated as "not seen".
@@ -60,12 +61,26 @@ class TrajectoryEngine:
         """
 
         self._trace = dict(space="content", regions=[]) if self.diagnostics else None
-        result = self._process_frame(drivable_mask, lane_mask, ego_mask, lane_prob)
+        # Recovery, conflict checks and promotion can consult the same evidence.
+        # Never retain a component or a reference to a caller's masks across frames.
+        self._selections = {}
+        try:
+            result = self._process_frame(drivable_mask, lane_mask, ego_mask, lane_prob)
+        finally:
+            self._selections = None
         if self._trace is not None:
             self._trace.update(final=result["mode"], veto=result["guidance_rejection"],
                                lane_rejection=result["lane_rejection"], source=result["offset_source"])
             result["diagnostics"] = self._trace
         return result
+
+    def _select(self, mask, *, ego=False):
+        key = "ego" if ego else "road"
+        if self._selections is None:
+            return self.fallback_policy.select(mask, center_x=self.cam_center_x)
+        if key not in self._selections:
+            self._selections[key] = self.fallback_policy.select(mask, center_x=self.cam_center_x)
+        return self._selections[key]
 
     def _process_frame(self, drivable_mask, lane_mask, ego_mask, lane_prob):
         # Default fallback payload
@@ -225,7 +240,7 @@ class TrajectoryEngine:
         # For independent images a bounded region can supply the missing edge.
         # Reject border truncation, multiple runs and a poor match to the visible line.
         mask = road if ego is None else (road > 0) & (ego > 0)
-        component, point, reason = self.fallback_policy.select(mask, center_x=self.cam_center_x)
+        component, point, reason = self._select(mask, ego=mask is not road)
         if reason or not self._valid_target(*point, component):
             return None
         rows = rows[-24:]
@@ -254,7 +269,7 @@ class TrajectoryEngine:
         offset = (x - self.cam_center_x) / self._perspective_scale(y)
         masks = [road] if ego is None else [(road > 0) & (ego > 0), road]
         for mask in masks:
-            component, point, reason = self.fallback_policy.select(mask, center_x=self.cam_center_x)
+            component, point, reason = self._select(mask, ego=mask is not road)
             if reason or not self._valid_target(*point, component):
                 continue
             _, veto = self._corridor(road, *point)
@@ -274,7 +289,7 @@ class TrajectoryEngine:
         masks = [road] if ego is None else [(ego > 0) & (road > 0), road]
         half = self.half_lane_px_bottom * self._perspective_scale(row)
         for mask in masks:
-            component, point, reason = self.fallback_policy.select(mask, center_x=self.cam_center_x)
+            component, point, reason = self._select(mask, ego=mask is not road)
             if reason or not self._valid_target(*point, component):
                 continue
             xs = np.flatnonzero(component[row])
@@ -397,14 +412,18 @@ class TrajectoryEngine:
     def _fragments(self, mask, prob):
         """Measure only original pixels. A gap may link fragments but has no votes."""
         start = self.H // 2
-        roi = np.ascontiguousarray(mask[start:] > 0, dtype=np.uint8)
+        bottom = mask[start:]
+        roi = bottom if bottom.dtype == np.uint8 else np.ascontiguousarray(bottom > 0, dtype=np.uint8)
+        if not cv2.countNonZero(roi):
+            return
         _, labels, stats, _ = cv2.connectedComponentsWithStats(roi, connectivity=8)
-        for idx, (x, y, w, h, _) in enumerate(stats[1:], 1):
-            if h < self.MIN_FRAGMENT_ROWS or w > 4 * h:
-                continue
+        heights = stats[1:, cv2.CC_STAT_HEIGHT]
+        widths = stats[1:, cv2.CC_STAT_WIDTH]
+        for idx in np.flatnonzero((heights >= self.MIN_FRAGMENT_ROWS) & (widths <= 4 * heights)) + 1:
+            x, y, w, h, _ = stats[idx]
             dy, dx = np.nonzero(labels[y:y+h, x:x+w] == idx)
             counts = np.bincount(dy)
-            if np.median(counts) > self.MAX_ROW_WIDTH:
+            if counts.max() > self.MAX_ROW_WIDTH and np.median(counts) > self.MAX_ROW_WIDTH:
                 continue
             xs = x + np.bincount(dy, weights=dx) / counts
             ys = np.arange(start + y, start + y + h)
@@ -424,16 +443,22 @@ class TrajectoryEngine:
     def _chains(self, fragments):
         """Join mutually preferred, vertically disjoint dashes with compatible tangents."""
         above, below = {}, {}
-        slopes = [(self._slope(x[:16]), self._slope(x[-16:])) for _, x in fragments]
+        slopes = {}
         starts = np.array([rows[0] for rows, _ in fragments])
         for i, (ys, xs) in enumerate(fragments):
             steps = starts - ys[-1]
-            for j in np.flatnonzero((steps > 0) & (steps <= self.MAX_MISSING_ROWS + 1)):
+            candidates = np.flatnonzero((steps > 0) & (steps <= self.MAX_MISSING_ROWS + 1))
+            if not len(candidates):
+                continue
+            end_slope = self._slope(xs[-16:])
+            for j in candidates:
                 step = steps[j]
                 centres = fragments[j][1]
                 dx = centres[0] - xs[-1]
-                error = max(abs(dx - step * slopes[i][1]), abs(dx - step * slopes[j][0]))
-                if error > 4 + 0.22 * step or abs(slopes[i][1] - slopes[j][0]) > 0.65:
+                if j not in slopes:
+                    slopes[j] = self._slope(centres[:16])
+                error = max(abs(dx - step * end_slope), abs(dx - step * slopes[j]))
+                if error > 4 + 0.22 * step or abs(end_slope - slopes[j]) > 0.65:
                     continue
                 cost = error + 0.2 * step
                 below[i] = min(below.get(i, (np.inf,)), (cost, j))
@@ -458,9 +483,6 @@ class TrajectoryEngine:
                 span = rows[-1] - rows[0] + 1
                 if len(rows) < self.MIN_FIT_ROWS or len(rows) < self.MIN_COVERAGE * span:
                     continue
-                fit = self._fit_points(centres, rows, self.MAX_FIT_RMS_PX)
-                if fit is None:
-                    continue
                 near = float(np.median(centres[-10:]))
                 side = "left" if near < self.cam_center_x else "right"
                 # Compare apparent distances at a common scale. Prefer longer
@@ -468,6 +490,9 @@ class TrajectoryEngine:
                 distance = abs(near - self.cam_center_x) / self._perspective_scale(rows[-1])
                 # An adjacent lane's outer marking is about three half-widths away.
                 if distance > self.MAX_SIDE_HALF_WIDTHS * self.half_lane_px_bottom:
+                    continue
+                fit = self._fit_points(centres, rows, self.MAX_FIT_RMS_PX)
+                if fit is None:
                     continue
                 rank = (distance + self.H - rows[-1] - 0.5 * len(rows), -len(rows), near)
                 if side not in best or rank < best[side][0]:
@@ -489,17 +514,20 @@ class TrajectoryEngine:
         straight/quadratic curve follows them within max_rms pixels.
         """
         xs, ys = np.asarray(xs, dtype=np.float64), np.asarray(ys, dtype=np.float64)
-        if len(ys) < 5 or ys.max() - ys.min() < self.MIN_FIT_ROWS:
+        if len(ys) < 5:
+            return None
+        lo, hi = ys.min(), ys.max()
+        if hi - lo < self.MIN_FIT_ROWS:
             return None
         # Short stretches cannot constrain curvature, so try a straight line first there
-        degrees = (1, 2) if ys.max() - ys.min() < 80 else (2, 1)
+        degrees = (1, 2) if hi - lo < 80 else (2, 1)
         for degree in degrees:
             try:
                 poly = np.poly1d(np.polyfit(ys, xs, degree))
             except np.linalg.LinAlgError:
                 continue
             if np.sqrt(np.mean((poly(ys) - xs) ** 2)) <= max_rms:
-                return poly, int(ys.min()), int(ys.max())
+                return poly, int(lo), int(hi)
         return None
 
     def _set_offset(self, traj_data):
@@ -600,7 +628,7 @@ class TrajectoryEngine:
                 * self._perspective_scale(y))
 
     def _region_target(self, road, mask):
-        component, center, reason = self.fallback_policy.select(mask, center_x=self.cam_center_x)
+        component, center, reason = self._select(mask, ego=mask is not road)
         if reason:
             return None, reason
         if not self._valid_target(*center, component):
@@ -661,28 +689,20 @@ class TrajectoryEngine:
 
     def _draw_region_edges(self, region_mask, traj_data):
         """Fit HUD edges only for an accepted component."""
-        left_pts = []
-        right_pts = []
         start_y = int(self.H * 0.55)
-
-        # Scan from the bottom of the screen upwards to find the edges of the region
-        for y in range(self.H - 1, start_y, -5):
-            row = region_mask[y, :]
-            x_indices = np.where(row > 0)[0]
-
-            if len(x_indices) > 10: # Require a minimum width to count as a valid surface
-                # A region touching the image border continues off-screen, so that is not a real edge
-                if x_indices[0] > 1:
-                    left_pts.append([x_indices[0], y])      # Left-most pixel
-                if x_indices[-1] < self.W - 2:
-                    right_pts.append([x_indices[-1], y])    # Right-most pixel
-
-        # 3. Fit each edge only over the rows where it was found, and only draw it if a curve follows it
-        for side, pts in (("left", left_pts), ("right", right_pts)):
-            if len(pts) < 5:
+        rows = region_mask[-1:start_y:-5] > 0
+        valid = np.count_nonzero(rows, axis=1) > 10
+        if np.count_nonzero(valid) < 5:
+            return
+        ys = np.arange(self.H - 1, start_y, -5)[valid]
+        pixels = rows[valid]
+        left = pixels.argmax(axis=1)
+        right = self.W - 1 - pixels[:, ::-1].argmax(axis=1)
+        # Keep the original bottom-up fit order and ignore clipped edges.
+        for side, xs, keep in (("left", left, left > 1), ("right", right, right < self.W - 2)):
+            if np.count_nonzero(keep) < 5:
                 continue
-            pts = np.array(pts)
-            fit = self._fit_points(pts[:, 0], pts[:, 1], max_rms=2 * self.MAX_FIT_RMS_PX)
+            fit = self._fit_points(xs[keep], ys[keep], max_rms=2 * self.MAX_FIT_RMS_PX)
             if fit is not None:
                 poly, y_lo, y_hi = fit
                 plot_y = np.linspace(y_lo, y_hi, num=20).astype(np.int32)
