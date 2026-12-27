@@ -12,7 +12,7 @@ from .benchmark_metrics import MemoryTrace, stage_percentiles
 from .checkpoints import PROJECT, load_model, resolve_weights
 from .dataset import validation_transform
 from .evaluation import check_logits, fp32_evaluation
-from .inference_input import prepare_rgb, prepare_tensor, transfer
+from .inference_input import RGBNormalizer, prepare_rgb, prepare_tensor, transfer
 from .split_data import ROOT, SIZE
 
 DEFAULT_IMAGES = PROJECT / ROOT / "val/images"
@@ -141,7 +141,7 @@ def benchmark(args, device):
     sync(device)
     load_ms = elapsed(start)
     meta.update(arch=arch, parameters=sum(p.numel() for p in model.parameters()))
-    transform = validation_transform(base=arch == "base")
+    transform = RGBNormalizer(validation_transform(base=arch == "base"))
     rows, resident = [], []
     with fp32_evaluation(device):
         env = environment(device)

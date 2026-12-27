@@ -1,6 +1,7 @@
 """Inference-only options shared by the HUD and pipeline entry points."""
 import argparse
 import math
+from contextlib import contextmanager
 
 
 DEFAULT_THRESHOLD = 0.50
@@ -37,7 +38,28 @@ def _parse_threshold(value):
         raise argparse.ArgumentTypeError(str(error)) from error
 
 
+def add_threads(parser):
+    parser.add_argument("--cpu-threads", type=positive_samples,
+                        help="PyTorch intra-op threads for inference only (CUDA default 1, CPU unchanged)")
+
+
+@contextmanager
+def inference_threads(count, device):
+    """Scope the process-wide setting to a serial CLI job, never model construction."""
+    import torch
+    previous = torch.get_num_threads()
+    selected = count if count is not None else (1 if device == "cuda" else previous)
+    if selected != previous:
+        torch.set_num_threads(selected)
+    try:
+        yield
+    finally:
+        if selected != previous:
+            torch.set_num_threads(previous)
+
+
 def add_inference_arguments(parser):
+    add_threads(parser)
     parser.add_argument("--camera-geometry", help="JSON camera assumptions for the unpadded view")
     parser.add_argument("--smooth", type=validate_smoothing, default=DEFAULT_SMOOTHING,
                         help="Video EMA weight of the newest frame in [0, 1] (default %(default)s, 0 disables)")

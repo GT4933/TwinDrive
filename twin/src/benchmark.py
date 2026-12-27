@@ -15,6 +15,7 @@ import torch
 from src.utils.benchmark_metrics import print_summary
 from src.utils.benchmarking import DEFAULT_IMAGES, benchmark, sustained
 from src.utils.evaluation import fp32_evaluation
+from src.utils.inference_options import add_threads, inference_threads
 from src.utils.inference_options import DEFAULT_RESIZE, RESIZE_MODES, DEFAULT_SMOOTHING, validate_smoothing
 
 
@@ -84,6 +85,7 @@ def positive(value):
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    add_threads(parser)
     parser.add_argument("--mode", choices=("checkpoint", "architecture", "pipeline"), default="checkpoint")
     parser.add_argument("--arch", choices=("auto", "base", "v1", "v2", "v2lf"))
     parser.add_argument("--weights", type=Path)
@@ -105,7 +107,7 @@ def parse_args(argv=None):
         parser.error("--er-guidance requires pipeline mode")
     if args.mode == "architecture" and any(x is not None for x in
             (args.arch, args.weights, args.expected_sha256, args.source, args.video,
-             args.samples, args.resize_mode, args.report)):
+             args.samples, args.resize_mode, args.report, args.cpu_threads)):
         parser.error("Architecture mode uses all models and synthetic inputs. Remove checkpoint-only options.")
     if args.mode == "pipeline":
         if not args.video or args.samples or args.iterations or args.repeats:
@@ -130,6 +132,11 @@ def main(argv=None):
         raise ValueError("CUDA unavailable")
     if args.mode == "architecture":
         return architectures(args, device)
+    with inference_threads(args.cpu_threads, device.type):
+        return run_real(args, device)
+
+
+def run_real(args, device):
     if args.report and args.report.exists():
         raise FileExistsError(f"Report exists: {args.report}")
     if args.mode == "pipeline":

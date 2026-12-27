@@ -252,6 +252,8 @@ def main():
     if args.mode in ("demo", "eval", "train", "full"):
         benchmark_cmd = [sys.executable, "twin/src/benchmark.py", "--arch", args.arch,
                          "--weights", args.weights, "--resize-mode", args.resize_mode]
+        if args.cpu_threads is not None:
+            benchmark_cmd.extend(["--cpu-threads", str(args.cpu_threads)])
         if args.video is not None:
             benchmark_cmd.extend(["--video", args.video])
         run_command("5a. Checkpoint preprocessing and FP32 forward benchmark", benchmark_cmd)
@@ -268,6 +270,8 @@ def main():
     infer_cmd = [sys.executable, "twin/src/infer.py", "--arch", args.arch, "--weights", args.weights,
                  "--road-thresh", str(args.road_thresh), "--lane-thresh", str(args.lane_thresh),
                  "--ego-thresh", str(args.ego_thresh), "--resize-mode", args.resize_mode]
+    if args.cpu_threads is not None:
+        infer_cmd.extend(["--cpu-threads", str(args.cpu_threads)])
     if args.video is not None:
         video_out = os.path.join(args.output_dir, "annotated_hud_video.mp4")
         infer_cmd.extend(["--video", args.video, "--output", video_out, "--smooth", str(args.smooth)])

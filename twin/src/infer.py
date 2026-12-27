@@ -27,11 +27,11 @@ from src.utils.evaluation import check_logits, fp32_evaluation
 from src.utils.hud_status import draw_panel, guidance_status, offset_label
 from src.utils.frame_geometry import FrameGeometry, validate_frame
 from src.utils.inference_io import check_destination, save_image, select_images, staged_output, verify_video, video_rate
-from src.utils.inference_options import (DEFAULT_RESIZE, DEFAULT_SMOOTHING, DEFAULT_THRESHOLD, RESIZE_MODES,
+from src.utils.inference_options import (DEFAULT_RESIZE, DEFAULT_SMOOTHING, DEFAULT_THRESHOLD, RESIZE_MODES, inference_threads,
                                          add_inference_arguments, positive_samples, validate_smoothing,
                                          validate_threshold)
 from src.utils.split_data import ROOT as DATA_ROOT, SIZE
-from src.utils.inference_input import prepare_rgb, prepare_tensor, transfer
+from src.utils.inference_input import RGBNormalizer, prepare_rgb, prepare_tensor, transfer
 
 
 @dataclass(frozen=True)
@@ -125,7 +125,7 @@ class ADASInferencePipeline:
             ego_mode = "unavailable"
         print(f"Inference thresholds | road > {self.road_thresh} | lane > {self.lane_thresh} "
               f"| ego > {self.ego_thresh} | HUD/fallback ego {ego_mode} | resize {resize_mode}")
-        self.transform = validation_transform(base=self.arch == "base")
+        self.transform = RGBNormalizer(validation_transform(base=self.arch == "base"))
 
         # Warm up the same precision and kernels used for measured frames.
         with torch.inference_mode(), fp32_evaluation(self.device):
@@ -146,11 +146,17 @@ class ADASInferencePipeline:
         if self.device.type == "cuda":
             torch.cuda.synchronize(self.device)
 
-    def _extract_prob(self, logits):
-        """Extracts foreground class-1 probability (H, W). Handles 1-channel sigmoid or 2-channel softmax."""
-        if logits.shape[1] > 1:
-            return torch.softmax(logits, dim=1)[0, 1].float().cpu().numpy()
-        return torch.sigmoid(logits)[0, 0].float().cpu().numpy()
+    @staticmethod
+    def _probabilities(outputs):
+        # Pack after forward only. Preserve the separate model outputs and reject
+        # non-finite values before sigmoid can hide infinities.
+        if all(x.ndim == 4 and x.shape[1] == 1 and x.dtype == torch.float32 for x in outputs):
+            packed = torch.cat(outputs, dim=1)
+            check_logits((packed,), "inference frame")
+            return torch.sigmoid(packed)[0].cpu().numpy()
+        check_logits(outputs, "inference frame")
+        return [((torch.softmax(x, dim=1)[0, 1] if x.shape[1] > 1 else torch.sigmoid(x)[0, 0])
+                 .cpu().numpy()) for x in outputs]
 
     @torch.inference_mode()
     def predict(self, bgr_image) -> SegmentationPrediction:
@@ -166,24 +172,22 @@ class ADASInferencePipeline:
             inference_time = time.perf_counter() - start_time
             if self.profile:
                 self.profile.forward(start_time, inference_time)
-            check_logits(outputs, "inference frame")
+            probs = self._probabilities(outputs)
         fps = 1.0 / max(inference_time, 1e-5)
 
-        road_prob = self._extract_prob(outputs[0])
-        lane_prob = self._extract_prob(outputs[1])
-        ego_prob = self._extract_prob(outputs[2]) if len(outputs) > 2 else None
+        road_prob, lane_prob = probs[:2]
+        ego_prob = probs[2] if len(probs) > 2 else None
         if geometry.content_size != SIZE:
             # Padding has no source pixels, even if the model assigns it high confidence.
-            valid = np.zeros(SIZE[::-1], dtype=bool)
-            geometry.content(valid)[:] = True
-            for prob in (road_prob, lane_prob, ego_prob):
-                if prob is not None:
-                    prob[~valid] = 0
-        road_mask = (road_prob > self.road_thresh).astype(np.uint8)
-        lane_mask = (lane_prob > self.lane_thresh).astype(np.uint8)
+            left, top, right, bottom = geometry.padding
+            for prob in probs:
+                prob[:top] = prob[SIZE[1]-bottom:] = 0
+                prob[:, :left] = prob[:, SIZE[0]-right:] = 0
+        road_mask = np.greater(road_prob, self.road_thresh, out=np.empty(road_prob.shape, np.uint8))
+        lane_mask = np.greater(lane_prob, self.lane_thresh, out=np.empty(lane_prob.shape, np.uint8))
         raw_ego_mask = constrained_ego_mask = None
         if ego_prob is not None:
-            raw_ego_mask = (ego_prob > self.ego_thresh).astype(np.uint8)
+            raw_ego_mask = np.greater(ego_prob, self.ego_thresh, out=np.empty(ego_prob.shape, np.uint8))
             constrained_ego_mask = raw_ego_mask & road_mask
         return SegmentationPrediction(
             road_prob=road_prob, lane_prob=lane_prob, ego_prob=ego_prob,
@@ -417,6 +421,13 @@ def main(argv=None):
                         help="Model architecture (default: auto-detected from weights)")
 
     args = parser.parse_args(argv)
+    if args.video is None and (args.decision_trace is not None or args.stable_promotion):
+        parser.error("--decision-trace and --stable-promotion require --video")
+    with inference_threads(args.cpu_threads, "cuda" if torch.cuda.is_available() else "cpu"):
+        return run_inference(args)
+
+
+def run_inference(args):
     options = dict(weights_path=args.weights, use_ego=args.use_ego, arch=args.arch, resize_mode=args.resize_mode,
                    reliable_guidance=args.er_guidance,
                    camera_geometry=CameraGeometry.from_json(args.camera_geometry) if args.camera_geometry else None,
@@ -428,8 +439,6 @@ def main(argv=None):
                             stable_promotion=args.stable_promotion, **options)
         return
 
-    if args.decision_trace is not None or args.stable_promotion:
-        parser.error("--decision-trace and --stable-promotion require --video")
     run_batch_inference(
         source_dir=args.source,
         output_dir=args.output,
