@@ -1,7 +1,7 @@
 import numpy as np
 import cv2
 
-from .fallback import FallbackPolicy
+from .fallback import FallbackPolicy, check_branch
 from .guidance import TransitionGuard, in_center_band, supported_corridor
 from ..utils.camera_geometry import CameraGeometry
 
@@ -14,8 +14,13 @@ class TrajectoryEngine:
         return supported_corridor(road, x, y, center_x=self.cam_center_x)
 
     def __init__(self, image_shape=(640, 360), ema_alpha=0.0, *, fallback_policy=None, temporal=None,
-                 camera_geometry=None, legacy_v3=False):
+                 camera_geometry=None, legacy_v3=False, diagnostics=False, stable_promotion=False,
+                 reliable_guidance=False):
         self.legacy_v3 = legacy_v3
+        self.diagnostics = diagnostics
+        self._trace = None
+        self.reliable_guidance = reliable_guidance and not legacy_v3
+        self.stable_promotion = stable_promotion or self.reliable_guidance
         self.fallback_policy = fallback_policy if fallback_policy is not None else FallbackPolicy()
         self.W, self.H = image_shape[0], image_shape[1]
         self.camera_geometry = CameraGeometry() if camera_geometry is None else camera_geometry
@@ -54,6 +59,15 @@ class TrajectoryEngine:
         lane_prob (optional): the lane head's per-pixel probabilities, used to keep only confident lines.
         """
 
+        self._trace = dict(space="content", regions=[]) if self.diagnostics else None
+        result = self._process_frame(drivable_mask, lane_mask, ego_mask, lane_prob)
+        if self._trace is not None:
+            self._trace.update(final=result["mode"], veto=result["guidance_rejection"],
+                               lane_rejection=result["lane_rejection"], source=result["offset_source"])
+            result["diagnostics"] = self._trace
+        return result
+
+    def _process_frame(self, drivable_mask, lane_mask, ego_mask, lane_prob):
         # Default fallback payload
         traj_data = {
             "camera_center_x": self.cam_center_x,
@@ -81,6 +95,10 @@ class TrajectoryEngine:
                 self._width_track = None
         prior_lane, self._lane_candidate = self._lane_candidate, None
         fits = self._boundaries(lane_mask, lane_prob)
+        self._single_fit = len(fits) == 1
+        if self._trace is not None:
+            self._trace["fits"] = {side: [int(lo), int(hi), len(rows)]
+                                   for side, (_, lo, hi, rows) in fits.items()}
 
         target, reason = self._lane_target(fits, drivable_mask)
         if len(fits) == 1:
@@ -96,7 +114,7 @@ class TrajectoryEngine:
                 traj_data.update(width_source=source, width_ratio=ratio)
         traj_data["lane_rejection"] = reason
         if target is None:
-            return self._fallback(drivable_mask, ego_mask, traj_data)
+            return self._fallback(drivable_mask, ego_mask, traj_data, lane_mask)
 
         center, row, radius = target
         support, veto = self._corridor(drivable_mask, center, row)
@@ -110,12 +128,15 @@ class TrajectoryEngine:
             # supported on this frame. Never synthesize missing boundaries.
             offset = (center - self.cam_center_x) / self._perspective_scale(row) / self.half_lane_px_bottom
             sides = frozenset(fits)
-            if prior_lane is None or prior_lane[0] != sides or abs(prior_lane[1] - offset) > .25:
-                fresh, _ = self._region_target(drivable_mask, (ego_mask > 0) & (drivable_mask > 0))
+            ratio = 4 * radius / self._nominal_width(row) if len(sides) == 2 else None
+            candidate, ready = self._promotion(prior_lane, sides, offset, ratio, fits)
+            if not ready:
+                fresh, reason = self._region_target(drivable_mask, (ego_mask > 0) & (drivable_mask > 0))
+                self._trace_region("incumbent_ego", fresh, reason)
                 if fresh is not None:
-                    self._lane_candidate = (sides, offset)
+                    self._lane_candidate = candidate
                     traj_data.update(lane_deferred=True, width_source=None, width_ratio=None)
-                    return self._region_result(traj_data, "EGO_LANE_FALLBACK", fresh)
+                    return self._region_result(traj_data, "EGO_LANE_FALLBACK", fresh, lane_mask)
         traj_data.update(mode="LANE_GUIDANCE", lane_center_x=center, ref_y=float(row))
         for side, (poly, lo, hi, _) in fits.items():
             ys = np.linspace(lo, hi, num=20).astype(np.int32)
@@ -130,6 +151,40 @@ class TrajectoryEngine:
                 # Keep image-space recovery independent of eligibility for cm.
                 self._width_track["measurable"] = result["offset_cm"] is not None
         return result
+
+    def _promotion(self, prior, sides, offset, ratio, fits):
+        """Confirm only compatible consecutive proposals. Never retain a target."""
+        restart = None
+        if prior is None:
+            restart = "first"
+        elif prior[0] != sides:
+            restart = "sides"
+        elif abs(prior[1] - offset) > .25:
+            restart = "offset"
+        elif self.stable_promotion and ratio is not None and abs(prior[2] - ratio) > .25:
+            restart = "width"
+        count = 1 if restart else prior[3] + 1
+        # Single edges rely on inferred width. Short overlap and widths near
+        # the image-space limits merit another observation too.
+        shared = (len(np.intersect1d(fits["left"][3], fits["right"][3], assume_unique=True))
+                  if ratio is not None else 0)
+        marginal = ratio is None or shared < self.MIN_FIT_ROWS or not .65 <= ratio <= 1.5
+        required = 3 if self.stable_promotion and marginal else 2
+        if not restart:
+            required = max(required, prior[4])
+        if self._trace is not None:
+            self._trace["promotion"] = dict(count=count, required=required, restart=restart,
+                                            shared=shared, offset=float(offset))
+        return (sides, offset, ratio, count, required), count >= required
+
+    def _trace_region(self, head, fresh, reason):
+        if self._trace is not None:
+            item = dict(head=head, rejection=reason)
+            if fresh is not None:
+                component, center, support = fresh
+                item.update(center=center, area=int(component.sum()),
+                            supported=int((component & support).sum()))
+            self._trace["regions"].append(item)
 
     def _nominal_width(self, rows):
         return 2 * self.half_lane_px_bottom * self.geometry.perspective_scale(rows)
@@ -268,6 +323,8 @@ class TrajectoryEngine:
             rows = next(iter(fits.values()))[3]
 
         y = int(rows[-1])
+        if getattr(self, "_trace", None) is not None:
+            self._trace.update(fit_row=y, observed_rows=len(rows))
         if y < 0.60 * self.H:
             return None, "too_distant"
         half = self.half_lane_px_bottom * self._perspective_scale(y)
@@ -287,6 +344,10 @@ class TrajectoryEngine:
             width = xs["right"] - xs["left"]
             end = min(f[2] for f in fits.values())
             tail = np.arange(y, end + 1)
+            if getattr(self, "_trace", None) is not None:
+                self._trace.update(pair_ratio=float(width[-1]/(2*half)),
+                                   width_range=[float(width.min()), float(width.max())],
+                                   proposed_x=float((xs["left"][-1]+xs["right"][-1])/2))
             if width.min() <= 0 or np.any(fits["right"][0](tail) <= fits["left"][0](tail)):
                 return None, "crossing"
             if not 0.5 <= width[-1] / (2 * half) <= 1.75:
@@ -306,6 +367,8 @@ class TrajectoryEngine:
             radius = half * width_ratio / 2
 
         center = float(centers[-1])
+        if getattr(self, "_trace", None) is not None:
+            self._trace.update(proposed_x=center, proposed_offset=float((center-self.cam_center_x)/half))
         if abs(center - self.cam_center_x) > self.MAX_OFFSET_HALF_WIDTHS * half:
             return None, "offset_limit"
         if not self._valid_target(center, y, road):
@@ -484,12 +547,20 @@ class TrajectoryEngine:
             return
         data.update(measurement_width_px=width, offset_cm=estimate, offset_unavailable_reason=None)
 
-    def _smooth(self, traj_data, component, *, lane_radius=None):
+    def _smooth(self, traj_data, component, *, lane_radius=None, branch_check=None):
         """Exponential moving average of the lane-centre offset across video frames."""
         scale = self._perspective_scale(traj_data["ref_y"])
         offset_bottom = (traj_data["lane_center_x"] - self.cam_center_x) / scale
-        if self.temporal and not self._transition.accept(
-                traj_data["mode"], offset_bottom / self.half_lane_px_bottom):
+        proposal = offset_bottom / self.half_lane_px_bottom
+        accepted = not self.temporal or self._transition.accept(
+            traj_data["mode"], proposal, recover=self.reliable_guidance)
+        if self.temporal and getattr(self, "_trace", None) is not None:
+            self._trace["guard"] = dict(mode=traj_data["mode"], offset=float(proposal),
+                                        accepted=accepted, restart=self._transition.restart,
+                                        recovered=self._transition.recovered,
+                                        required=self._transition.required,
+                                        pending=self._transition.pending)
+        if not accepted:
             return self._withhold(traj_data, "pending_transition", pending=True)
         if self._ema_mode != traj_data["mode"]:
             self._ema_offset = None
@@ -507,7 +578,9 @@ class TrajectoryEngine:
                 )
                 if within_lane and self._valid_target(candidate, traj_data["ref_y"], component):
                     lo, hi = sorted((round(candidate), round(traj_data["lane_center_x"])))
-                    if self.legacy_v3 or component[round(traj_data["ref_y"]), lo:hi+1].all():
+                    if self.legacy_v3 or (component[round(traj_data["ref_y"]), lo:hi+1].all()
+                                          and (branch_check is None or not branch_check(
+                                              (candidate,traj_data["ref_y"])))):
                         offset_bottom = blended
                         traj_data["lane_center_x"] = candidate
                     else:
@@ -537,13 +610,30 @@ class TrajectoryEngine:
             return None, veto
         return (component, center, support), None
 
-    def _region_result(self, data, mode, fresh):
+    def _region_result(self, data, mode, fresh, lane):
         component, center, support = fresh
+        valid = component & support
+        if self.reliable_guidance:
+            def check(point, *, initial=False):
+                evidence = {} if self._trace is not None else None
+                reason = check_branch(valid, lane, point, self.cam_center_x,
+                                      self.half_lane_px_bottom*self._perspective_scale(point[1]),
+                                      data["lane_rejection"], evidence, single=self._single_fit)
+                if evidence is not None:
+                    if initial or not reason:
+                        self._trace.update(evidence)
+                    else:
+                        # Preserve the evidence for the raw target if EMA is vetoed.
+                        self._trace["ema_rejection"] = reason
+                return reason
+            veto = check(center, initial=True)
+            if veto:
+                return self._withhold(data, veto)
         data.update(mode=mode, lane_center_x=center[0], ref_y=center[1])
         self._draw_region_edges(component, data)
-        return self._smooth(data, component & support)
+        return self._smooth(data, valid, branch_check=check if self.reliable_guidance else None)
 
-    def _fallback(self, drivable_mask, ego_mask, traj_data):
+    def _fallback(self, drivable_mask, ego_mask, traj_data, lane):
         """Validate each candidate independently. Keep segmentation visible on abstention."""
         if ego_mask is not None:
             ego_mask = (ego_mask > 0) & (drivable_mask > 0)
@@ -552,12 +642,13 @@ class TrajectoryEngine:
             if mask is None:
                 continue
             fresh, reason = self._region_target(drivable_mask, mask)
+            self._trace_region(head, fresh, reason)
             if reason in ("disconnected_corridor", "narrow_target", "shallow_corridor"):
                 return self._withhold(traj_data, reason)
             if reason is not None:
                 traj_data["fallback_rejections"][head] = reason
                 continue
-            return self._region_result(traj_data, mode, fresh)
+            return self._region_result(traj_data, mode, fresh, lane)
 
         if self.temporal and not self.legacy_v3:
             self._withhold(traj_data, None)

@@ -2,6 +2,8 @@ import os
 import sys
 import time
 import argparse
+import json
+from contextlib import ExitStack
 from collections import Counter
 import math
 from pathlib import Path
@@ -104,7 +106,8 @@ class ADASInferencePipeline:
     def __init__(self, weights_path=None, device=None, lane_thresh=DEFAULT_THRESHOLD, ema_alpha=0.0,
                  use_ego=None, arch="auto", *, road_thresh=DEFAULT_THRESHOLD, ego_thresh=DEFAULT_THRESHOLD,
                  resize_mode=DEFAULT_RESIZE, fallback_policy=None, temporal=None, camera_geometry=None,
-                 warmup=10, metadata=None, legacy_v3=False):
+                 warmup=10, metadata=None, legacy_v3=False, diagnostics=False, stable_promotion=False,
+                 reliable_guidance=False):
         if resize_mode not in RESIZE_MODES:
             raise ValueError(f"Unknown resize mode {resize_mode!r}")
         ema_alpha = validate_smoothing(ema_alpha)
@@ -133,7 +136,9 @@ class ADASInferencePipeline:
         self._sync()
         self.trajectory_engine = TrajectoryEngine(image_shape=SIZE, ema_alpha=ema_alpha,
                                                   fallback_policy=fallback_policy, temporal=temporal,
-                                                  camera_geometry=camera_geometry, legacy_v3=legacy_v3)
+                                                  camera_geometry=camera_geometry, legacy_v3=legacy_v3,
+                                                  diagnostics=diagnostics, stable_promotion=stable_promotion,
+                                                  reliable_guidance=reliable_guidance)
         self.hud_visualizer = HUDVisualizer()
 
     def _sync(self):
@@ -198,7 +203,10 @@ class ADASInferencePipeline:
         if geometry.content_size != (engine.W, engine.H):
             self.trajectory_engine = TrajectoryEngine(image_shape=geometry.content_size, ema_alpha=engine.ema_alpha,
                                                       fallback_policy=engine.fallback_policy, temporal=engine.temporal,
-                                                      camera_geometry=engine.camera_geometry, legacy_v3=engine.legacy_v3)
+                                                      camera_geometry=engine.camera_geometry, legacy_v3=engine.legacy_v3,
+                                                      diagnostics=engine.diagnostics,
+                                                      stable_promotion=engine.stable_promotion,
+                                                      reliable_guidance=engine.reliable_guidance)
         ego_mask = prediction.constrained_ego_mask if self.use_ego else None
         if self.profile:
             self.profile.observe(self.trajectory_engine)
@@ -245,6 +253,7 @@ def run_batch_inference(
     ego_thresh=DEFAULT_THRESHOLD,
     resize_mode=DEFAULT_RESIZE,
     camera_geometry=None,
+    reliable_guidance=False,
 ):
     """Run selected images independently, failing on any unreadable input or unsuccessful write."""
     output = Path(output_dir)
@@ -264,7 +273,7 @@ def run_batch_inference(
             pipeline = ADASInferencePipeline(weights_path=weights_path, use_ego=use_ego, arch=arch,
                                              road_thresh=road_thresh, lane_thresh=lane_thresh,
                                              ego_thresh=ego_thresh, resize_mode=resize_mode,
-                                             camera_geometry=camera_geometry)
+                                             camera_geometry=camera_geometry, reliable_guidance=reliable_guidance)
         annotated, data, fps = pipeline.process_image(image)
         save_image(target, annotated)
         elapsed_ms += 1000.0 / fps
@@ -281,7 +290,8 @@ def run_batch_inference(
 def run_video_inference(video_path, output_path, weights_path=None, lane_thresh=DEFAULT_THRESHOLD,
                         ema_alpha=DEFAULT_SMOOTHING, use_ego=None, arch="auto", *,
                         road_thresh=DEFAULT_THRESHOLD, ego_thresh=DEFAULT_THRESHOLD, resize_mode=DEFAULT_RESIZE,
-                        camera_geometry=None):
+                        camera_geometry=None, decision_trace=None, stable_promotion=False,
+                        reliable_guidance=False):
     """Write a constant-size MP4 and verify the decoded output before publishing it."""
     source, target = Path(video_path), Path(output_path)
     if not source.is_file():
@@ -296,10 +306,20 @@ def run_video_inference(video_path, output_path, weights_path=None, lane_thresh=
             weights_path=weights_path, ema_alpha=ema_alpha, temporal=True, use_ego=use_ego,
             arch=arch, road_thresh=road_thresh, lane_thresh=lane_thresh, ego_thresh=ego_thresh,
             resize_mode=resize_mode, camera_geometry=camera_geometry,
+            diagnostics=decision_trace is not None, stable_promotion=stable_promotion,
+            reliable_guidance=reliable_guidance,
         )
 
-    with staged_output(target) as staged:
-        count, elapsed_ms, modes, size, fps_in = process_stream(source, create_pipeline, staged)
+    with ExitStack() as stack:
+        staged = stack.enter_context(staged_output(target))
+        trace = None
+        if decision_trace is not None:
+            path = Path(decision_trace)
+            if path.suffix.lower() != ".jsonl" or path.exists():
+                raise ValueError("Decision trace requires a new .jsonl file")
+            temp = stack.enter_context(staged_output(path))
+            trace = stack.enter_context(temp.open("x", encoding="utf-8"))
+        count, elapsed_ms, modes, size, fps_in = process_stream(source, create_pipeline, staged, trace=trace)
         verify_video(staged, size, fps_in, count)
 
     mean_ms = elapsed_ms / count
@@ -308,7 +328,7 @@ def run_video_inference(video_path, output_path, weights_path=None, lane_thresh=
     print(f"Annotated video saved to '{target}'")
 
 
-def process_stream(source, create_pipeline, staged=None, *, headless=False, profile=None):
+def process_stream(source, create_pipeline, staged=None, *, headless=False, profile=None, trace=None):
     """Shared sequential decoder and optional MP4 writer. Caller verifies after release."""
     count, elapsed_ms, modes = 0, 0.0, Counter()
     cap = cv2.VideoCapture(str(source))
@@ -348,6 +368,11 @@ def process_stream(source, create_pipeline, staged=None, *, headless=False, prof
                 validate_frame(annotated)
                 if annotated.shape != frame.shape:
                     raise ValueError(f"HUD size changed at frame {count + 1}")
+            if trace is not None:
+                record = dict(frame=count, content_size=data["geometry"].content_size,
+                              direction=data["direction"], offset=data["offset_normalized"],
+                              **data["diagnostics"])
+                trace.write(json.dumps(record, allow_nan=False)+"\n")
             if writer is not None:
                 start = time.perf_counter()
                 writer.write(annotated)
@@ -383,19 +408,28 @@ def main(argv=None):
     add_inference_arguments(parser)
     parser.add_argument("--weights", help="Explicit checkpoint (auto/v2lf default: g3 Experiment A)")
     inputs.add_argument("--video", type=str, default=None, help="Process a video file instead of images")
+    parser.add_argument("--decision-trace", type=Path, help="Write video decisions to a new JSONL file")
+    parser.add_argument("--er-guidance", action="store_true",
+                        help="Use experimental ER corridor checks, stable promotion and transition recovery")
+    parser.add_argument("--stable-promotion", action="store_true",
+                        help="Confirm marginal lane fits for an extra frame during ego fallback")
     parser.add_argument("--arch", choices=["v1", "v2", "v2lf", "base", "auto"], default="auto",
                         help="Model architecture (default: auto-detected from weights)")
 
     args = parser.parse_args(argv)
     options = dict(weights_path=args.weights, use_ego=args.use_ego, arch=args.arch, resize_mode=args.resize_mode,
+                   reliable_guidance=args.er_guidance,
                    camera_geometry=CameraGeometry.from_json(args.camera_geometry) if args.camera_geometry else None,
                    road_thresh=args.road_thresh, lane_thresh=args.lane_thresh, ego_thresh=args.ego_thresh)
 
     if args.video is not None:
         out = args.output if args.output.lower().endswith(".mp4") else os.path.join(args.output, "hud_video.mp4")
-        run_video_inference(args.video, out, ema_alpha=args.smooth, **options)
+        run_video_inference(args.video, out, ema_alpha=args.smooth, decision_trace=args.decision_trace,
+                            stable_promotion=args.stable_promotion, **options)
         return
 
+    if args.decision_trace is not None or args.stable_promotion:
+        parser.error("--decision-trace and --stable-promotion require --video")
     run_batch_inference(
         source_dir=args.source,
         output_dir=args.output,

@@ -15,7 +15,7 @@ from twin.src.utils.temporal_metrics import episodes, summarize, compare
 from src.utils.frame_geometry import FrameGeometry
 
 
-def replay(ref, path):
+def replay(ref, path, *, er5=False, er6=False):
     with np.load(path, allow_pickle=False) as cache:
         if cache["checkpoint"] != ref["checkpoint"] or cache["source"] != ref["sha256"]:
             raise ValueError("Wrong prediction cache")
@@ -24,7 +24,10 @@ def replay(ref, path):
     g = FrameGeometry.for_frame(np.empty((h,w,3),np.uint8),"letterbox")
     if g.content_size != (width,masks.shape[2]):
         raise ValueError("Incorrect trajectory geometry")
-    engines = [TrajectoryEngine(g.content_size, .4, temporal=True, legacy_v3=old)
+    er5 = er5 or er6
+    engines = [TrajectoryEngine(g.content_size, .4, temporal=True, legacy_v3=old and not er5,
+                                reliable_guidance=er6 and not old,
+                                stable_promotion=er5 and not old, diagnostics=er5 and not old)
                for old in (True,False)]
     index = 0
     rows = []
@@ -44,7 +47,9 @@ def replay(ref, path):
         for engine in engines:
             data = engine.process_frame(road,lane,ego,prob)
             d = decision(g.source_trajectory(data),g,road,ego)
-            if engine.legacy_v3:
+            if engine is engines[0]:
+                if er5:
+                    d.update(deferred=data["lane_deferred"], blocked=data["ema_blocked"])
                 old = row["production"]
                 for k,v in old.items():
                     if v != d[k] and not (isinstance(v,float) and d[k] is not None
@@ -52,6 +57,8 @@ def replay(ref, path):
                         raise ValueError(f"Baseline mismatch {path} {row['frame']} {k}")
             else:
                 d.update(deferred=data["lane_deferred"], blocked=data["ema_blocked"])
+                if er5:
+                    d["trace"] = data["diagnostics"]
                 rows.append(dict(row, production=d))
     if index != len(values):
         raise ValueError("Extra lane probabilities")

@@ -55,7 +55,8 @@ def summarize(rows, domain):
 
 def verify_primary(key, rows, conditions, checkpoint):
     path = "experiment_A" if key == "A" else "lf2_seed42"
-    ref = json.loads(Path(f"outputs/lf6_lane_evaluation/{path}.json").read_bytes())
+    report = Path("outputs/lr6/LR5.json") if key=="LR5" else Path(f"outputs/lf6_lane_evaluation/{path}.json")
+    ref = json.loads(report.read_bytes())
     if checkpoint != ref["checkpoint"]:
         raise ValueError(f"Checkpoint identity mismatch for {key}")
     for domain in ("bdd","idd"):
@@ -69,6 +70,15 @@ def verify_primary(key, rows, conditions, checkpoint):
             for k in ("tp","tn","fp","fn"):
                 if totals["lane_"+k] != ref["lanes"]["g3_lane_v1"][k]:
                     raise ValueError("LF2 lane counts changed")
+    if key=="LR5":
+        reference = json.loads(Path("outputs/lr6/parity.json").read_bytes())
+        if reference["checkpoint"]!=checkpoint["sha256"] or reference["frames"].keys()!=rows.keys():
+            raise ValueError("LR5 parity reference mismatch")
+        for name,r in rows.items():
+            d = reference["frames"][name]
+            if d["mode"]!=r["mode"] or (r["target"] and (round(d["x"]),round(d["y"]))!=(r["x"],r["y"])):
+                raise ValueError("LR5 guidance mismatch "+name)
+        return
     with Path("outputs/r345/frames.csv").open(newline="") as f:
         previous = [r for r in csv.DictReader(f) if r["model"]==key and r["lane"]=="50"]
     if len(previous)!=len(rows) or {r["name"] for r in previous}!=rows.keys():
@@ -82,7 +92,7 @@ def verify_primary(key, rows, conditions, checkpoint):
                 raise ValueError(f"Guidance mismatch on {old['name']}")
 
 
-def inputs(root, semantic):
+def inputs(root, semantic, keys=KEYS):
     conditions = json.loads((root/"conditions.json").read_bytes())["frames"]
     primary = json.loads((root/"primary.json").read_bytes())
     v1 = json.loads(semantic.read_bytes())
@@ -93,7 +103,7 @@ def inputs(root, semantic):
         raise ValueError("Split or evaluation settings changed")
     sem_names = {k for k,v in names.items() if v=="semantic"}
     models = {}
-    for key in KEYS:
+    for key in keys:
         model = primary["results"][key]
         rows = model["frames"]
         sem = v1["results"][key]
@@ -120,7 +130,7 @@ def inputs(root, semantic):
     return conditions, models
 
 
-def aggregate(conditions, models):
+def aggregate(conditions, models, keys=KEYS):
     buckets = defaultdict(list)
     schema = {}
     for n,c in conditions.items():
@@ -132,11 +142,11 @@ def aggregate(conditions, models):
         groups = len({conditions[n]["group"] for n in names})
         row = dict(domain=domain, condition=field, value=value, images=len(names), groups=groups,
                    small=len(names)<30 or groups<10)
-        for key in KEYS:
+        for key in keys:
             scores = summarize([models[key][n] for n in names], domain)
             row.update({key+"_"+k:v for k,v in scores.items()})
         for k in ("road_iou","lane_iou","ego_iou","coverage","ego_hit_rate","hits_per_frame"):
-            a,b = row.get("A_"+k),row.get("LF2_"+k)
+            a,b = (row.get(model+"_"+k) for model in keys)
             if a is not None and b is not None:
                 row["delta_pp_"+k] = 100*(b-a)
         yield row

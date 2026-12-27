@@ -72,11 +72,13 @@ class Profile:
     def finish(self, data, decode, frame_seconds):
         self.parts["other"] = self.row["trajectory"] - sum(self.parts.values())
         self.rows.append(dict(frame=len(self.rows), mode=data["mode"], decode=1000 * decode,
+                              direction=data["direction"], offset_normalized=data["offset_normalized"],
                               frame_total=1000 * frame_seconds, trajectory_detail=self.parts, **self.row))
 
 
 def means(rows):
-    return {k: fmean(row[k] for row in rows) for k in rows[0] if k not in ("mode", "frame", "trajectory_detail", "frame_total")}
+    return {k: fmean(row[k] for row in rows) for k in rows[0] if k not in
+            ("mode", "direction", "offset_normalized", "frame", "trajectory_detail", "frame_total")}
 
 
 def latency_summary(rows):
@@ -128,6 +130,7 @@ def benchmark_pipeline(args, device):
     start = perf_counter()
     pipeline = ADASInferencePipeline(weights_path=path, device=device, arch=args.arch,
                                      temporal=True, ema_alpha=args.smooth, resize_mode=args.resize_mode,
+                                     reliable_guidance=args.er_guidance,
                                      warmup=args.warmup, metadata=meta)
     startup = 1000 * (perf_counter() - start)
     meta.update(arch=pipeline.arch, parameters=sum(p.numel() for p in pipeline.model.parameters()))
@@ -152,6 +155,7 @@ def benchmark_pipeline(args, device):
             print(" | ".join(f"{k} {v:.3f}" for k, v in result["mean_ms"].items()), flush=True)
             print_summary(mode, result["frame_latency_ms"], result["memory"])
     return dict(checkpoint=meta, environment=env, source=str(args.video.resolve()), passes=passes,
+                er_guidance=pipeline.trajectory_engine.reliable_guidance,
                 startup_ms=startup, warmup_frames=args.warmup, three_pass_job_ms=1000 * (perf_counter()-job),
                 resize_mode=args.resize_mode, smooth=args.smooth, use_ego=pipeline.use_ego,
                 camera_geometry=asdict(pipeline.trajectory_engine.camera_geometry),

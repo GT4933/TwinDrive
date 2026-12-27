@@ -156,6 +156,17 @@ class MediaTests(unittest.TestCase):
         cap.read.side_effect = [(True, self.frame)] * frames + [(False, None)]
         return cap
 
+    def test_trace_requires_new_jsonl_and_video(self):
+        trace = self.root / "existing.jsonl"
+        trace.write_text("original")
+        for path in [trace, self.root / "wrong.csv"]:
+            with self.assertRaisesRegex(ValueError, "new .jsonl"):
+                infer.run_video_inference(self.source, self.output, decision_trace=path)
+        self.assertEqual(trace.read_text(), "original")
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            infer.main(["--decision-trace",str(trace)])
+        self.engine.assert_not_called()
+
     def test_bad_capture_released(self):
         odd = self.capture()
         odd.read.side_effect = [(True, self.frame[:, :-1])]

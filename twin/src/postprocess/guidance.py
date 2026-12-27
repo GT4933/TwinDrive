@@ -74,8 +74,10 @@ class TransitionGuard:
         if self.misses > 2:
             self.gap_anchor = None
 
-    def accept(self, mode, offset):
+    def accept(self, mode, offset, *, recover=False):
         # Offsets are signed fractions of the nominal half-lane width.
+        self.restart = None
+        self.recovered = False
         anchor = self.last or self.gap_anchor
         if anchor is not None:
             previous_mode, previous = anchor
@@ -87,10 +89,24 @@ class TransitionGuard:
                     reversal or delta > .75 or (mode != previous_mode and delta > .50)):
                 self.required = 2
         if self.required:
-            if (self.pending is None or self.pending[0] != mode
-                    or abs(self.pending[1] - offset) > .25
-                    or (self.pending[1] * offset < 0 and (self.legacy or not in_center_band(offset)))
-                    or (not self.legacy and in_center_band(self.pending[1]) != in_center_band(offset))):
+            if self.pending is None:
+                self.restart = "first"
+            elif self.pending[0] != mode:
+                self.restart = "mode"
+            elif abs(self.pending[1] - offset) > .25:
+                self.restart = "offset"
+            elif self.pending[1] * offset < 0 and (self.legacy or not in_center_band(offset)):
+                self.restart = "direction"
+            elif not self.legacy and in_center_band(self.pending[1]) != in_center_band(offset):
+                # Allow a small same-side move back into the dead zone on
+                # two-frame jumps only. Reversal/conflict guards stay strict.
+                if not (recover and self.required == 2 and in_center_band(offset)
+                        and self.pending[1]*offset > 0
+                        and abs(self.pending[1]-offset) <= CENTER_TOLERANCE/2):
+                    self.restart = "center_band"
+                else:
+                    self.recovered = True
+            if self.restart:
                 self.pending = (mode, offset, 1)
             else:
                 self.pending = (mode, offset, self.pending[2] + 1)

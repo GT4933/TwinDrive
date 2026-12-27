@@ -8,7 +8,7 @@ import cv2
 import numpy as np
 import torch
 
-from twin.src.evaluate_semantic import MODELS
+from twin.src.evaluate_semantic import MODELS, checkpoint_spec
 from src.postprocess.trajectory import TrajectoryEngine
 from src.utils.checkpoints import load_model
 from src.utils.evaluation import check_logits, evaluation_loader, fp32_evaluation
@@ -48,14 +48,14 @@ def measure(probs, truth, bdd):
 
 
 def predict(key, loader, device):
-    run, expected = MODELS[key]
+    run, expected = checkpoint_spec(key)
     path = Path(f"twin/weights_v2lf_run_{run}_seed42/best_model.pth")
     if sha256(path.read_bytes()).hexdigest() != expected:
         raise ValueError(f"Unexpected {key} weights")
     meta = dict(sha256=expected)
     model, _ = load_model("v2lf", path, device, metadata=meta)
     if meta["training_manifest_sha256"] != MANIFEST or meta["training_lane_manifest_sha256"] != (
-            LANES if key == "LF2" else MANIFEST):
+            LANES if key in ("LF2","LR5") else MANIFEST):
         raise ValueError("Wrong training population")
     rows = {}
     with fp32_evaluation(device):
@@ -78,6 +78,7 @@ def predict(key, loader, device):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--lr5",action="store_true",help="Compare A and LR5")
     args = parser.parse_args()
     if args.output.exists():
         raise FileExistsError(args.output)
@@ -92,7 +93,7 @@ def main():
     if dataset.filenames != sorted(hashes) or len(hashes) != 658:
         raise ValueError("Primary split changed")
     loader = evaluation_loader(dataset, device, 8, 0)
-    results = {key: predict(key, loader, device) for key in ("A", "LF2")}
+    results = {key: predict(key, loader, device) for key in ("A", "LR5" if args.lr5 else "LF2")}
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with args.output.open("x", encoding="utf-8") as f:
         json.dump(dict(manifest=MANIFEST, lanes=LANES, device=device.type, precision="FP32",

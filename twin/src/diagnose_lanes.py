@@ -27,12 +27,19 @@ OUT = PROJECT / "outputs/lf5_lane_diagnostics"
 VERSIONS = (ROOT.name, OUTPUT.name)
 
 
-def predictions(model, loader, device):
+def predictions(model, loader, device, recipe=None):
     model.eval()
     with fp32_evaluation(device):
-        for images, _, masks, valid in tqdm(loader, desc="BDD lanes", mininterval=10):
+        for batch in tqdm(loader, desc="BDD lanes", mininterval=10):
+            images, road, masks, valid = batch[:4]
             if not (valid == 1).all():
                 raise ValueError("Expected human BDD validation masks only")
+            if recipe is not None:
+                from src.utils.lane_research import probe_batch
+                probs, probes = probe_batch(model, images.to(device), road.to(device),
+                                            masks.to(device), batch[4].to(device), recipe)
+                yield from zip(probs, masks.numpy(), probes, strict=True)
+                continue
             outputs = model(images.to(device, dtype=torch.float32))
             check_logits(outputs, "LF5")
             if outputs[1].shape != (len(images), 1, *masks.shape[1:]):
@@ -116,13 +123,15 @@ def publish(dest, summary, tables):
             raise FileExistsError(f"Different report at {dest}. Choose a new --out-dir.")
 
 
-def diagnose(weights, dest, batch_size, workers, device):
+def diagnose(weights, dest, batch_size, workers, device, *, lr=False):
     root, overlay = PROJECT / ROOT, PROJECT / OUTPUT
     parent, rows = inventory(root)
     manifest = (overlay / "manifest.json").read_bytes()
     info = json.loads(manifest)
     entries = {r["name"]: r for r in info["masks"] if r["split"] == "val"}
-    dataset = TwinLiteNetDataset(root / "val", is_train=False, bdd_lane_root=overlay)
+    hashes = {r["name"]:r["sha256"] for r in rows if r["split"]=="val"}
+    dataset = TwinLiteNetDataset(root / "val", is_train=False, bdd_lane_root=overlay,
+                                 with_ego=lr, validation_hashes=hashes if lr else None)
     indices = [i for i, name in enumerate(dataset.filenames) if name in dataset.bdd_lanes]
     names = [dataset.filenames[i] for i in indices]
     selected = {r["name"]: r for r in rows if r["split"] == "val"}
@@ -130,14 +139,32 @@ def diagnose(weights, dest, batch_size, workers, device):
         raise ValueError("Incomplete BDD validation set")
     loader = evaluation_loader(Subset(dataset, indices), device, batch_size, workers)
     checkpoint = digest(weights.read_bytes())
-    model, arch = load_model("v2lf", weights, device)
+    metadata = {}
+    model, arch = load_model("v2lf", weights, device, metadata=metadata)
+    probes, recipe = {}, None
+    if lr:
+        from src.utils.lane_probes import loss_recipe
+        from src.utils.lane_research import summarize
+        recipe = loss_recipe(torch.load(weights,map_location="cpu",weights_only=True)["args"])
+        version = metadata["training_lane_version"]
+        if (version not in VERSIONS or metadata["training_manifest_sha256"] != parent
+                or metadata["training_lane_manifest_sha256"] != (parent if version==ROOT.name else digest(manifest))):
+            raise ValueError("LR checkpoint and dataset identities differ")
+        model.requires_grad_(False)
 
     def records():
-        for name, (prob, mask) in zip(names, predictions(model, loader, device), strict=True):
+        for name, item in zip(names, predictions(model, loader, device, recipe), strict=True):
+            prob, mask = item[:2]
+            if lr:
+                probes[name] = item[2]
             old, label = sources(selected[name], entries[name])
             yield name, prob, old, mask, label
 
     summary, tables = collect(records())
+    if lr:
+        frames = [r for r in tables["frames.csv"] if r["version"]==OUTPUT.name]
+        summary["lr"], tables["losses.csv"] = summarize(frames,tables["paths.csv"],probes,recipe)
+        summary["lr"].update(checkpoint=metadata,target=OUTPUT.name)
     expected = info["summary"]["val"]
     current = summary[OUTPUT.name]
     if (current["images"] != expected["images"] or current["target_pixels"] != expected["pixels"]
@@ -151,6 +178,14 @@ def diagnose(weights, dest, batch_size, workers, device):
                    lane_manifest_sha256=digest(manifest), split="bdd/val", threshold=0.5,
                    size=list(SIZE), precision="FP32", device=str(device), batch_size=batch_size)
     publish(dest, summary, tables)
+    if lr:
+        for key, group in summary["lr"]["marking"].items():
+            print(f"{key} | {group['paths']} paths | 2 px coverage {group['coverage_2px']:.2%}")
+        for key, group in summary["lr"]["density"].items():
+            print(f"{key} | {group['images']} images | FP {group['fp']} | FN {group['fn']}")
+        loss = summary["lr"]["loss"]
+        print(f"Lane loss {loss['means']['current']:.6f} | foreground gradient share "
+              f"{loss['foreground_gradient_share']['current']}")
     for v in VERSIONS:
         m = summary[v]
         print(f"{v} | {m['images']} images | IoU {m['iou']:.6%} | F1 {m['f1']:.6%} "
@@ -162,9 +197,14 @@ def diagnose(weights, dest, batch_size, workers, device):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--weights", type=Path, default=REFERENCE)
-    parser.add_argument("--out-dir", type=Path, default=OUT)
+    parser.add_argument("--out-dir", type=Path)
+    parser.add_argument("--lr", action="store_true",
+                        help="Include LR1–LR3 marking, sparse/empty and frozen loss diagnostics")
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--workers", type=int, default=0)
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda" if torch.cuda.is_available() else "cpu")
     args = parser.parse_args()
-    diagnose(args.weights, args.out_dir, args.batch_size, args.workers, torch.device(args.device))
+    dest = args.out_dir or (PROJECT / "outputs/lr_lane_diagnostics" if args.lr else OUT)
+    if args.lr:
+        torch.set_num_threads(1)
+    diagnose(args.weights, dest, args.batch_size, args.workers, torch.device(args.device), lr=args.lr)

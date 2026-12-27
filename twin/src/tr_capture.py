@@ -19,15 +19,19 @@ def catalog():
         return list(csv.DictReader(f))
 
 
-def capture():
+def capture(*, lr5=False):
     torch.set_num_threads(1)
     cv2.setNumThreads(1)
     CACHE.mkdir(parents=True, exist_ok=True)
     paths = {p.name:p for folder in ("r345","v3/clips","v3/road","v3/weather")
              for p in (Path("outputs")/folder).glob("*.mp4")}
-    for model in ("A","LF2"):
-        run, expected = MODELS[model]
-        weights = Path(f"twin/weights_v2lf_run_{run}_seed42/best_model.pth")
+    for model in (("LR5",) if lr5 else ("A","LF2")):
+        if lr5:
+            from twin.src.lr6_video import ROOT, WEIGHTS, EXPECTED
+            weights, expected = WEIGHTS, EXPECTED
+        else:
+            run, expected = MODELS[model]
+            weights = Path(f"twin/weights_v2lf_run_{run}_seed42/best_model.pth")
         if digest(weights) != expected:
             raise ValueError("Checkpoint mismatch")
         pipe = ADASInferencePipeline(weights_path=weights, temporal=True, use_ego=True)
@@ -37,7 +41,8 @@ def capture():
             dest = CACHE/(key+".npz")
             if dest.exists():
                 continue
-            ref = json.loads((BASE/entry["capture"]/(key+".json")).read_bytes())
+            reference = ROOT/"video"/(path.stem+".json") if lr5 else BASE/entry["capture"]/(key+".json")
+            ref = json.loads(reference.read_bytes())
             if digest(path) != entry["sha256"] or ref["checkpoint"] != expected:
                 raise ValueError(key)
             cap = cv2.VideoCapture(str(path))
@@ -67,4 +72,7 @@ def capture():
 
 
 if __name__ == "__main__":
-    capture()
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--lr5", action="store_true")
+    capture(lr5=parser.parse_args().lr5)

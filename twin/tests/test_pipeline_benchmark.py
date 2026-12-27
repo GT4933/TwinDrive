@@ -18,7 +18,12 @@ from src.utils import pipeline_benchmark as pb
 
 class PipelineBenchmarkTests(unittest.TestCase):
     def test_cli_guards(self):
+        pipeline = ["--mode", "pipeline", "--video", "clip"]
+        self.assertFalse(cli.parse_args(pipeline).er_guidance)
+        self.assertTrue(cli.parse_args(pipeline + ["--er-guidance"]).er_guidance)
         with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                cli.parse_args(["--er-guidance"])
             for flags in ([], ["--video", "clip", "--samples", "2"], ["--video", "clip", "--smooth", "nan"],
                           ["--video", "clip", "--iterations", "5"], ["--video", "clip", "--repeats", "3"]):
                 with self.assertRaises(SystemExit):
@@ -48,7 +53,7 @@ class PipelineBenchmarkTests(unittest.TestCase):
                 writer.release()
             report = root / "timing.json"
             flags = ["--mode", "pipeline", "--video", str(video), "--device", "cpu", "--warmup", "1",
-                     "--weights", str(weights), "--report", str(report), "--smooth", "0"]
+                     "--weights", str(weights), "--report", str(report), "--smooth", "0", "--er-guidance"]
             with patch.object(infer, "load_model", return_value=(Model().eval(), "v2lf")), \
                     patch.object(infer.HUDVisualizer, "draw_hud", autospec=True,
                                  side_effect=infer.HUDVisualizer.draw_hud) as draw, \
@@ -65,11 +70,14 @@ class PipelineBenchmarkTests(unittest.TestCase):
                     cli.main(flags)
                 self.assertFalse((root / "failed.json").exists())
             result = json.loads(report.read_text())
+            self.assertTrue(result["er_guidance"])
             self.assertEqual(result["smooth"], 0)
             self.assertEqual(set(result["passes"]), {"headless", "hud", "video"})
             for mode, data in result["passes"].items():
                 self.assertEqual(data["size"], [320, 240])
                 self.assertEqual(data["frame_count"], 3)
+                self.assertNotIn("offset_normalized", data["mean_ms"])
+                self.assertIn("offset", data["trajectory_detail_ms"])
                 self.assertEqual(sum(x["count"] for x in data["by_mode"].values()), 3)
                 self.assertAlmostEqual(data["fps"], 3000 / data["wall_ms"])
                 totals = [r["frame_total"] for r in data["frame_ms"]]

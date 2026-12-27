@@ -47,7 +47,7 @@ def decision(data, geometry, road, ego):
                 veto=data["guidance_rejection"],reason=data["lane_rejection"])
 
 
-def capture(pipe, path):
+def capture(pipe, path, *, current_tr=False):
     pipe.trajectory_engine.reset()
     cap = cv2.VideoCapture(str(path))
     rows = []
@@ -66,7 +66,9 @@ def capture(pipe, path):
                 g = p.geometry
                 if i == 0:
                     size = g.source_size
-                    control = TrajectoryEngine(image_shape=g.content_size,ema_alpha=0.,temporal=True,legacy_v3=True)
+                    control = TrajectoryEngine(image_shape=g.content_size,ema_alpha=0.,temporal=True,
+                                               legacy_v3=not current_tr,
+                                               stable_promotion=pipe.trajectory_engine.stable_promotion)
                 if size != g.source_size:
                     raise ValueError("Changing geometry within clip")
                 road,lane,ego,prob = map(g.content,(p.road_mask,p.lane_mask,p.constrained_ego_mask,p.lane_prob))
@@ -75,6 +77,8 @@ def capture(pipe, path):
                 row = dict(frame=i, brightness=float(gray.mean()), contrast=float(gray.std()),
                            highlights=float((gray>=250).mean()), gray_sha256=sha256(gray).hexdigest(),
                            production=decision(data,g,road,ego), no_ema=decision(other,g,road,ego))
+                if current_tr:
+                    row["production"].update(deferred=data["lane_deferred"], blocked=data["ema_blocked"])
                 masks = dict(road=road,lane=lane,ego=ego)
                 if previous is not None:
                     for name,mask in masks.items():

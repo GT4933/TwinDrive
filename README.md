@@ -179,6 +179,19 @@ to [compare Experiment A with both sets of validation labels](docs/g3_lane_lf5.m
 This reports strict scores, spatial tolerance, path coverage and threshold sensitivity
 under `outputs/lf5_lane_diagnostics/`. Checkpoint selection and inference defaults stay unchanged.
 
+The [L4–L5 audit](docs/g3_lane_loss_decoder_audit.md) compares lane loss, class imbalance
+and frozen decoder probes for Experiment A and LF2.
+
+Run `python -B twin/src/diagnose_lanes.py --lr` to include [LR1–LR3 marking,
+sparse-scene and loss diagnostics](docs/g3_lr1_lr3.md) for Experiment A. Use
+`--weights` and a separate `--out-dir` for another compatible g3 v2lf checkpoint.
+
+The [LR4 controlled Tversky protocol](docs/g3_lr4_protocol.md) records the LF2 control,
+promotion criteria against A, preflight checks and the separate future LR5 launch command.
+
+The [LR6 comparison](docs/g3_lr6_results.md) recommends LR5 for research and records
+the remaining fallback and video stability issues. Inference still defaults to A.
+
 For [versioned evaluation](docs/g3_lane_lf6.md) without the raw JSONs, run
 `python -B twin/src/evaluate.py --arch v2lf --workers 0 --lane-version both`.
 This scores the same predictions against `g3` and `g3_lane_v1` in one pass.

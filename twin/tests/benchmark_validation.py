@@ -7,17 +7,22 @@ import numpy as np
 import torch
 
 from twin.src import benchmark as cli
-from twin.tests.hc6_validation import MODELS, VAL, MANIFEST_SHA, digest
+from twin.tests.hc6_validation import MODELS as HC_MODELS, VAL, MANIFEST_SHA, digest
+from twin.src.lr6_video import WEIGHTS, EXPECTED
 from src.utils import benchmarking as bench
 from src.infer import ADASInferencePipeline
 from src.utils.pipeline_benchmark import Profile
 
+MODELS = {**HC_MODELS, "LR5": (WEIGHTS, EXPECTED)}
+
 
 class BenchmarkValidation(unittest.TestCase):
     def test_profile_preserves_guidance_and_hud(self):
-        for name, (path, sha) in MODELS.items():
+        for name, er in (("A", False), ("LF2", False), ("LR5", False), ("A", True), ("LR5", True)):
+            path, sha = MODELS[name]
             self.assertEqual(digest(path), sha)
-            pipe = ADASInferencePipeline(weights_path=path, temporal=True, ema_alpha=.4, device="cuda")
+            pipe = ADASInferencePipeline(weights_path=path, temporal=True, ema_alpha=.4, device="cuda",
+                                         reliable_guidance=er)
             draw = pipe.hud_visualizer.draw_hud
 
             def fixed_fps(*args, **kwargs):
@@ -47,6 +52,9 @@ class BenchmarkValidation(unittest.TestCase):
 
     def test_lf2(self):
         self.check_model("LF2", 4384)
+
+    def test_lr5(self):
+        self.check_model("LR5", 4932)
 
     def check_model(self, name, update):
         self.assertTrue(torch.cuda.is_available())

@@ -3,6 +3,11 @@ import cv2
 
 
 _REASON = {
+    "weak_local_support": "Weak target support",
+    "unanchored_branch": "No connected near corridor",
+    "separating_marking": "Marking separates target",
+    "conflicting_branch": "Conflicting corridor evidence",
+    "truncated_branch": "Short off-axis corridor",
     "outside_measurement_region": "Outside distance estimation range",
     "unstable_pair": "Lane width inconsistent",
     "unmeasurable_prior_pair": "Prior width unavailable for distance",

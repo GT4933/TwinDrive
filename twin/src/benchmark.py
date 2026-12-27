@@ -93,6 +93,7 @@ def parse_args(argv=None):
     inputs.add_argument("--video", type=Path, help="Read consecutive frames from the start")
     parser.add_argument("--resize-mode", choices=RESIZE_MODES)
     parser.add_argument("--smooth", type=validate_smoothing, help="Pipeline video EMA (default 0.4)")
+    parser.add_argument("--er-guidance", action="store_true", help="Enable the complete production ER policy in pipeline mode")
     parser.add_argument("--samples", type=positive, help="Maximum real frames (default 64)")
     parser.add_argument("--warmup", type=positive, default=10)
     parser.add_argument("--iterations", type=positive, help="Resident forwards per repeat")
@@ -100,6 +101,8 @@ def parse_args(argv=None):
     parser.add_argument("--device", choices=("cpu", "cuda"))
     parser.add_argument("--report", type=Path, help="New JSON report file for checkpoint or pipeline mode")
     args = parser.parse_args(argv)
+    if args.er_guidance and args.mode != "pipeline":
+        parser.error("--er-guidance requires pipeline mode")
     if args.mode == "architecture" and any(x is not None for x in
             (args.arch, args.weights, args.expected_sha256, args.source, args.video,
              args.samples, args.resize_mode, args.report)):
