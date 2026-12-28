@@ -1,0 +1,31 @@
+{
+  "model": {
+    "format": "twindrive-g3-inference-v1",
+    "arch": "v2lf",
+    "lane_version": "g3",
+    "seed": 42,
+    "update": 5480,
+    "run_id": "b5c69fe5b30f451fb9640db2cc395426",
+    "training_manifest_sha256": "2e98ade5173dcd84a03e6c719c4a3ca943070a20e922d61fa1dcc246c079a372",
+    "source_sha256": "4299d52616511f8cdb85a7e60d7523fb235f4cd517dfb49261b208bef638a6e6",
+    "reference_environment": {
+      "python": "3.13.2",
+      "torch": "2.13.0+cu126",
+      "torchvision": "0.28.0+cu126",
+      "numpy": "2.4.4",
+      "opencv": "5.0.0",
+      "albumentations": "2.0.8"
+    },
+    "inference": {
+      "precision": "FP32",
+      "input": "RGB 640x360 letterbox, ImageNet normalization",
+      "threshold": "sigmoid > 0.50",
+      "ego": "intersect with road for guidance",
+      "video_policy": "TR",
+      "ema": 0.4
+    },
+    "purpose": "Inference and evaluation only. Use with TwinDrive g3 and --weights experiment_A.pth. Uncalibrated research demo."
+  },
+  "weights_sha256": "89f9217047522de3a9760dbc463bd931ca6d26f3f5d916cb46ddee6adbff5445",
+  "bundle_sha256": "31ff3432fec6343fa98a3f2e3de69550c2db4445317e092b5b1bf281694c5300"
+}

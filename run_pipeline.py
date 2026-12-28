@@ -5,18 +5,13 @@ Automates the complete workflow from environment diagnostics to data preparation
 model training, hardware benchmarking, metric evaluation, and HUD telemetry inference.
 Supports TwinDrive (v1, v2, v2lf) and the original base_paper TwinLiteNet model.
 
-Usage Examples:
-    # 1. Demo run with environment checks, hardware benchmarks and sample HUD frames
-    python run_pipeline.py --mode demo
+From the project root with local Experiment A weights and validation images:
+    python run_pipeline.py --mode demo --samples 3 --output-dir outputs/demo
+    python run_pipeline.py --mode eval --workers 0 --batch-size 8 --output-dir outputs/eval
 
-    # 2. Evaluation run: benchmark hardware, score validation split, generate HUD predictions
-    python run_pipeline.py --mode eval
-
-    # 3. Model training: verify data, extract ego masks, train v2lf model, evaluate and test
-    python run_pipeline.py --mode train --arch v2lf --epochs 10
-
-    # 4. Base Paper Baseline: evaluate or run inference using the original TwinLiteNet model
-    python run_pipeline.py --arch base --weights base_paper/test_/model_2.pth --mode demo
+Demo runs setup, the FP32 checkpoint benchmark and inference. Evaluation can
+prepare missing data and also scores the split. Both train and full start training.
+See README.md for direct video inference, complete ER and pipeline timing.
 """
 
 import os

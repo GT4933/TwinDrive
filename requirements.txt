@@ -1,12 +1,5 @@
-# ==============================================================================
-# TwinDrive & TwinLiteNet (Base Paper) Unified Requirements
-# ==============================================================================
-# Note: On Windows/Linux, install PyTorch with your target CUDA runtime first:
-#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124
-# Then install this unified requirements file:
-#   pip install -r requirements.txt
-# ==============================================================================
-
+# See the root README for g3 setup and the tested CUDA environment.
+# Install compatible PyTorch and torchvision builds before the remaining dependencies.
 # Core Deep Learning & Vision (Shared across TwinDrive & base_paper)
 torch>=2.11
 torchvision>=0.26
