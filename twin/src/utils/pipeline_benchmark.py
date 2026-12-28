@@ -90,7 +90,7 @@ def latency_summary(rows):
                 trajectory_percentiles_ms=stage_percentiles(details, details[0]))
 
 
-def run_pass(pipeline, source, mode, target=None):
+def run_pass(pipeline, source, mode, target=None, *, decode_depth=0, encode_depth=0):
     profile = Profile()
     pipeline.trajectory_engine.reset()
     pipeline.profile = profile
@@ -98,7 +98,8 @@ def run_pass(pipeline, source, mode, target=None):
         with MemoryTrace(pipeline.device) as trace:
             start = perf_counter()
             count, _, modes, size, rate = process_stream(
-                source, lambda: pipeline, target, headless=mode == "headless", profile=profile)
+                source, lambda: pipeline, target, headless=mode == "headless", profile=profile,
+                decode_depth=decode_depth, encode_depth=encode_depth)
             wall = perf_counter() - start
     finally:
         profile.detach()
@@ -114,6 +115,7 @@ def run_pass(pipeline, source, mode, target=None):
         subset = [r for r in rows if r["mode"] == name]
         by_mode[name] = dict(count=n, **latency_summary(subset))
     return dict(frame_count=count, size=list(size), source_fps=rate, wall_ms=1000 * wall,
+                decode_depth=decode_depth, encode_depth=encode_depth,
                 fps=count / wall, by_mode=by_mode, frame_ms=rows, memory=trace.report(),
                 over_budget_frames=sum(row["frame_total"] > 1000 / rate for row in rows),
                 **latency_summary(rows),
@@ -135,16 +137,18 @@ def benchmark_pipeline(args, device):
     startup = 1000 * (perf_counter() - start)
     meta.update(arch=pipeline.arch, parameters=sum(p.numel() for p in pipeline.model.parameters()))
     print(f"Power {env['power']} | SHA-256 {meta['sha256']}", flush=True)
+    print(f"Queue depth: decode {args.decode_depth}, encode {args.encode_depth} (0 = inline)", flush=True)
     passes = {}
     with TemporaryDirectory() as folder:
         for mode in ("headless", "hud", "video"):
             if mode == "video":
                 target = Path(folder) / "benchmark.mp4"
                 with staged_output(target) as staged:
-                    result = run_pass(pipeline, args.video, mode, staged)
+                    result = run_pass(pipeline, args.video, mode, staged, decode_depth=args.decode_depth,
+                                      encode_depth=args.encode_depth)
                 result.update(codec="mp4v", bytes_written=target.stat().st_size)
             else:
-                result = run_pass(pipeline, args.video, mode)
+                result = run_pass(pipeline, args.video, mode, decode_depth=args.decode_depth)
             if passes:
                 reference = passes["headless"]
                 if (any(reference[k] != result[k] for k in ("frame_count", "size", "source_fps"))
@@ -154,6 +158,12 @@ def benchmark_pipeline(args, device):
             print(f"{mode} | {result['frame_count']} frames | {result['fps']:.2f} FPS | mean ms/frame", flush=True)
             print(" | ".join(f"{k} {v:.3f}" for k, v in result["mean_ms"].items()), flush=True)
             print_summary(mode, result["frame_latency_ms"], result["memory"])
+            if mode == "video":
+                slowest = max(result["frame_ms"], key=lambda row: row["write"])
+                print(f"Write P95 {result['percentiles_ms']['write']['p95']:.2f} ms | "
+                      f"max {slowest['write']:.2f} ms at frame {slowest['frame']} | "
+                      f"release {result['writer_release_ms']:.2f} ms | "
+                      f"{result['over_budget_frames']} frames over budget")
     return dict(checkpoint=meta, environment=env, source=str(args.video.resolve()), passes=passes,
                 er_guidance=pipeline.trajectory_engine.reliable_guidance,
                 startup_ms=startup, warmup_frames=args.warmup, three_pass_job_ms=1000 * (perf_counter()-job),

@@ -35,6 +35,7 @@ for var in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
 from twin.src.utils.split_data import ROOT, YOLOP
 from twin.src.utils.checkpoints import resolve_weights
 from twin.src.utils.inference_options import add_inference_arguments, positive_samples
+from twin.src.utils.video_io import add_video_options
 from twin.src.utils.semantic_supervision import add_semantic_arguments
 from twin.src.utils.training_options import add_schedule, validate_schedule
 from twin.src.utils.lane_versions import LEGACY, add_lane_version
@@ -140,10 +141,13 @@ def parse_args(argv=None):
         help="Skip metric evaluation step"
     )
     add_inference_arguments(parser)
+    add_video_options(parser)
     add_lane_version(parser, evaluation=True)
     add_semantic_arguments(parser)
     add_pseudo_arguments(parser, pipeline=True)
     args = parser.parse_args(argv)
+    if not args.video and (args.decode_depth or args.encode_depth):
+        parser.error("Video queues require --video")
     validate_schedule(parser, args)
     if args.lane_version == "both" and (args.mode != "eval" or args.skip_eval):
         parser.error("--lane-version both requires --mode eval with evaluation enabled")
@@ -275,6 +279,7 @@ def main():
     if args.video is not None:
         video_out = os.path.join(args.output_dir, "annotated_hud_video.mp4")
         infer_cmd.extend(["--video", args.video, "--output", video_out, "--smooth", str(args.smooth)])
+        infer_cmd.extend(["--decode-depth", str(args.decode_depth), "--encode-depth", str(args.encode_depth)])
         step = "6. Video ADAS HUD Inference"
     else:
         infer_cmd.extend(["--samples", str(args.samples), "--random", "--output", args.output_dir])

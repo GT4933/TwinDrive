@@ -16,6 +16,7 @@ from src.utils.benchmark_metrics import print_summary
 from src.utils.benchmarking import DEFAULT_IMAGES, benchmark, sustained
 from src.utils.evaluation import fp32_evaluation
 from src.utils.inference_options import add_threads, inference_threads
+from src.utils.video_io import add_video_options
 from src.utils.inference_options import DEFAULT_RESIZE, RESIZE_MODES, DEFAULT_SMOOTHING, validate_smoothing
 
 
@@ -86,6 +87,7 @@ def positive(value):
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     add_threads(parser)
+    add_video_options(parser)
     parser.add_argument("--mode", choices=("checkpoint", "architecture", "pipeline"), default="checkpoint")
     parser.add_argument("--arch", choices=("auto", "base", "v1", "v2", "v2lf"))
     parser.add_argument("--weights", type=Path)
@@ -103,6 +105,8 @@ def parse_args(argv=None):
     parser.add_argument("--device", choices=("cpu", "cuda"))
     parser.add_argument("--report", type=Path, help="New JSON report file for checkpoint or pipeline mode")
     args = parser.parse_args(argv)
+    if args.mode != "pipeline" and (args.decode_depth or args.encode_depth):
+        parser.error("Video queues require --mode pipeline")
     if args.er_guidance and args.mode != "pipeline":
         parser.error("--er-guidance requires pipeline mode")
     if args.mode == "architecture" and any(x is not None for x in

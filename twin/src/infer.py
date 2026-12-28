@@ -26,7 +26,8 @@ from src.utils.dataset import validation_transform
 from src.utils.evaluation import check_logits, fp32_evaluation
 from src.utils.hud_status import draw_panel, guidance_status, offset_label
 from src.utils.frame_geometry import FrameGeometry, validate_frame
-from src.utils.inference_io import check_destination, save_image, select_images, staged_output, verify_video, video_rate
+from src.utils.inference_io import check_destination, save_image, select_images, staged_output, verify_video
+from src.utils.video_io import VideoIO, add_video_options
 from src.utils.inference_options import (DEFAULT_RESIZE, DEFAULT_SMOOTHING, DEFAULT_THRESHOLD, RESIZE_MODES, inference_threads,
                                          add_inference_arguments, positive_samples, validate_smoothing,
                                          validate_threshold)
@@ -299,7 +300,7 @@ def run_video_inference(video_path, output_path, weights_path=None, lane_thresh=
                         ema_alpha=DEFAULT_SMOOTHING, use_ego=None, arch="auto", *,
                         road_thresh=DEFAULT_THRESHOLD, ego_thresh=DEFAULT_THRESHOLD, resize_mode=DEFAULT_RESIZE,
                         camera_geometry=None, decision_trace=None, stable_promotion=False,
-                        reliable_guidance=False):
+                        reliable_guidance=False, decode_depth=0, encode_depth=0):
     """Write a constant-size MP4 and verify the decoded output before publishing it."""
     source, target = Path(video_path), Path(output_path)
     if not source.is_file():
@@ -327,7 +328,8 @@ def run_video_inference(video_path, output_path, weights_path=None, lane_thresh=
                 raise ValueError("Decision trace requires a new .jsonl file")
             temp = stack.enter_context(staged_output(path))
             trace = stack.enter_context(temp.open("x", encoding="utf-8"))
-        count, elapsed_ms, modes, size, fps_in = process_stream(source, create_pipeline, staged, trace=trace)
+        count, elapsed_ms, modes, size, fps_in = process_stream(
+            source, create_pipeline, staged, trace=trace, decode_depth=decode_depth, encode_depth=encode_depth)
         verify_video(staged, size, fps_in, count)
 
     mean_ms = elapsed_ms / count
@@ -336,20 +338,20 @@ def run_video_inference(video_path, output_path, weights_path=None, lane_thresh=
     print(f"Annotated video saved to '{target}'")
 
 
-def process_stream(source, create_pipeline, staged=None, *, headless=False, profile=None, trace=None):
-    """Shared sequential decoder and optional MP4 writer. Caller verifies after release."""
+def process_stream(source, create_pipeline, staged=None, *, headless=False, profile=None, trace=None,
+                   decode_depth=0, encode_depth=0):
+    """Ordered inference with optional overlapped I/O. Caller verifies after release."""
+    if headless and staged is not None:
+        raise ValueError("Headless processing cannot write video")
+    if encode_depth and staged is None:
+        raise ValueError("An encode queue requires video output")
     count, elapsed_ms, modes = 0, 0.0, Counter()
-    cap = cv2.VideoCapture(str(source))
-    writer = None
-    try:
-        if not cap.isOpened():
-            raise OSError(f"Could not open video '{source}'")
-        fps_in = video_rate(cap, source)
-        expected = cap.get(cv2.CAP_PROP_FRAME_COUNT)
+    with ExitStack() as stack:
+        io = VideoIO(stack, source, decode_depth, encode_depth, profile)
+        fps_in, expected = io.fps, io.expected
         while True:
-            frame_start = time.perf_counter()
-            ok, frame = cap.read()
-            decode = time.perf_counter() - frame_start
+            frame_start, decoded, ok, frame = io.read()
+            received = time.perf_counter()
             if not ok or frame is None:
                 if not count:
                     raise OSError(f"No decodable frames in '{source}'")
@@ -363,9 +365,7 @@ def process_stream(source, create_pipeline, staged=None, *, headless=False, prof
                     raise ValueError(f"MP4 requires even frame dimensions to avoid cropping, got {size}")
                 pipeline = create_pipeline()
                 if staged is not None:
-                    writer = cv2.VideoWriter(str(staged), cv2.VideoWriter_fourcc(*"mp4v"), fps_in, size)
-                    if not writer.isOpened():
-                        raise OSError(f"Could not open video writer for '{staged}'")
+                    io.open_writer(staged, size)
             if frame.shape[:2][::-1] != size:
                 raise ValueError(f"Frame size changed at frame {count + 1} in '{source}'")
             if headless:
@@ -381,27 +381,18 @@ def process_stream(source, create_pipeline, staged=None, *, headless=False, prof
                               direction=data["direction"], offset=data["offset_normalized"],
                               **data["diagnostics"])
                 trace.write(json.dumps(record, allow_nan=False)+"\n")
-            if writer is not None:
-                start = time.perf_counter()
-                writer.write(annotated)
-                if profile:
-                    profile.mark("write", start)
+            if staged is not None:
+                io.write(annotated, count, frame_start)
             if profile:
-                profile.finish(data, decode, time.perf_counter() - frame_start)
+                if decode_depth:
+                    profile.row["decode_queue"] = (received-decoded)*1000
+                profile.finish(data, decoded-frame_start, time.perf_counter() - frame_start)
             elapsed_ms += 1000.0 / fps
             modes[data["mode"]] += 1
             count += 1
+        io.drain()
         if math.isfinite(expected) and expected > 0 and count != round(expected):
             raise OSError(f"Decoded {count} frames from '{source}', expected {expected:g}")
-    finally:
-        try:
-            if writer is not None:
-                start = time.perf_counter()
-                writer.release()
-                if profile:
-                    profile.finalize_ms = 1000 * (time.perf_counter() - start)
-        finally:
-            cap.release()
     return count, elapsed_ms, modes, size, fps_in
 
 
@@ -414,6 +405,7 @@ def main(argv=None):
     parser.add_argument("--random", action="store_true", help="Sample images randomly rather than alphabetically")
     parser.add_argument("--bdd-only", action="store_true", help="Filter for BDD100K images (exclude IDD Lite)")
     add_inference_arguments(parser)
+    add_video_options(parser)
     parser.add_argument("--weights", help="Explicit checkpoint (auto/v2lf default: g3 Experiment A)")
     inputs.add_argument("--video", type=str, default=None, help="Process a video file instead of images")
     parser.add_argument("--decision-trace", type=Path, help="Write video decisions to a new JSONL file")
@@ -425,6 +417,8 @@ def main(argv=None):
                         help="Model architecture (default: auto-detected from weights)")
 
     args = parser.parse_args(argv)
+    if not args.video and (args.decode_depth or args.encode_depth):
+        parser.error("Video queues require --video")
     if args.video is None and (args.decision_trace is not None or args.stable_promotion):
         parser.error("--decision-trace and --stable-promotion require --video")
     with inference_threads(args.cpu_threads, "cuda" if torch.cuda.is_available() else "cpu"):
@@ -440,6 +434,7 @@ def run_inference(args):
     if args.video is not None:
         out = args.output if args.output.lower().endswith(".mp4") else os.path.join(args.output, "hud_video.mp4")
         run_video_inference(args.video, out, ema_alpha=args.smooth, decision_trace=args.decision_trace,
+                            decode_depth=args.decode_depth, encode_depth=args.encode_depth,
                             stable_promotion=args.stable_promotion, **options)
         return
 
