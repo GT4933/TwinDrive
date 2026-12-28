@@ -86,6 +86,7 @@ def positive(value):
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--amp", action="store_true", help="Experimental CUDA FP16 autocast for real-input benchmarks")
     add_threads(parser)
     add_video_options(parser)
     parser.add_argument("--mode", choices=("checkpoint", "architecture", "pipeline"), default="checkpoint")
@@ -105,6 +106,8 @@ def parse_args(argv=None):
     parser.add_argument("--device", choices=("cpu", "cuda"))
     parser.add_argument("--report", type=Path, help="New JSON report file for checkpoint or pipeline mode")
     args = parser.parse_args(argv)
+    if args.amp and (args.mode == "architecture" or args.device == "cpu"):
+        parser.error("--amp requires a CUDA checkpoint or pipeline benchmark")
     if args.mode != "pipeline" and (args.decode_depth or args.encode_depth):
         parser.error("Video queues require --mode pipeline")
     if args.er_guidance and args.mode != "pipeline":
@@ -132,6 +135,8 @@ def parse_args(argv=None):
 def main(argv=None):
     args = parse_args(argv)
     device = torch.device(args.device or ("cuda" if torch.cuda.is_available() else "cpu"))
+    if args.amp and device.type != "cuda":
+        raise ValueError("--amp requires CUDA")
     if device.type == "cuda" and not torch.cuda.is_available():
         raise ValueError("CUDA unavailable")
     if args.mode == "architecture":

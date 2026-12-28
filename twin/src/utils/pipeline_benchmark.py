@@ -129,11 +129,14 @@ def benchmark_pipeline(args, device):
     path, meta = checkpoint_identity(args)
     with fp32_evaluation(device):
         env = environment(device)
+    amp = getattr(args, "amp", False)
+    if amp:
+        env["precision"] = "AMP-FP16"
     start = perf_counter()
     pipeline = ADASInferencePipeline(weights_path=path, device=device, arch=args.arch,
                                      temporal=True, ema_alpha=args.smooth, resize_mode=args.resize_mode,
                                      reliable_guidance=args.er_guidance,
-                                     warmup=args.warmup, metadata=meta)
+                                     warmup=args.warmup, metadata=meta, benchmark_amp=amp)
     startup = 1000 * (perf_counter() - start)
     meta.update(arch=pipeline.arch, parameters=sum(p.numel() for p in pipeline.model.parameters()))
     print(f"Power {env['power']} | SHA-256 {meta['sha256']}", flush=True)

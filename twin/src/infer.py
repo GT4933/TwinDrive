@@ -23,6 +23,7 @@ from src.postprocess.trajectory import TrajectoryEngine
 from src.utils.camera_geometry import CameraGeometry
 from src.utils.checkpoints import load_model
 from src.utils.dataset import validation_transform
+from src.utils.inference_precision import AmpForward
 from src.utils.evaluation import check_logits, fp32_evaluation
 from src.utils.hud_status import draw_panel, guidance_status, offset_label
 from src.utils.frame_geometry import FrameGeometry, validate_frame
@@ -112,7 +113,7 @@ class ADASInferencePipeline:
                  use_ego=None, arch="auto", *, road_thresh=DEFAULT_THRESHOLD, ego_thresh=DEFAULT_THRESHOLD,
                  resize_mode=DEFAULT_RESIZE, fallback_policy=None, temporal=None, camera_geometry=None,
                  warmup=10, metadata=None, legacy_v3=False, diagnostics=False, stable_promotion=False,
-                 reliable_guidance=False):
+                 reliable_guidance=False, benchmark_amp=False):
         if resize_mode not in RESIZE_MODES:
             raise ValueError(f"Unknown resize mode {resize_mode!r}")
         ema_alpha = validate_smoothing(ema_alpha)
@@ -121,9 +122,12 @@ class ADASInferencePipeline:
         self.lane_thresh = validate_threshold(lane_thresh)
         self.ego_thresh = validate_threshold(ego_thresh)
         self.device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
-        print(f"Initializing ADAS pipeline on {self.device} (FP32)")
+        precision = "AMP-FP16" if benchmark_amp else "FP32"
+        print(f"Initializing ADAS pipeline on {self.device} ({precision})")
         opts = {} if metadata is None else {"metadata": metadata}
         self.model, self.arch = load_model(arch, weights_path, self.device, **opts)
+        if benchmark_amp:
+            self.model = AmpForward(self.model).eval()
         self.use_ego = self.arch == "v2lf" if use_ego is None else use_ego
         ego_mode = "road-constrained" if self.use_ego else "off"
         if self.arch in ("v1", "base"):

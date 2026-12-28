@@ -1,4 +1,4 @@
-"""B1–B3. Batch-one stage timings in milliseconds, using the production FP32 policy."""
+"""B1–B3. Batch-one stage timings in milliseconds, FP32 by default."""
 import hashlib
 import platform
 import statistics
@@ -12,6 +12,7 @@ from .benchmark_metrics import MemoryTrace, stage_percentiles
 from .checkpoints import PROJECT, load_model, resolve_weights
 from .dataset import validation_transform
 from .evaluation import check_logits, fp32_evaluation
+from .inference_precision import AmpForward
 from .inference_input import RGBNormalizer, prepare_rgb, prepare_tensor, transfer
 from .split_data import ROOT, SIZE
 
@@ -145,7 +146,10 @@ def benchmark(args, device):
     rows, resident = [], []
     with fp32_evaluation(device):
         env = environment(device)
-        print(f"Device {device} | power {env['power']} | FP32 | batch 1 | SHA-256 {fingerprint}", flush=True)
+        if getattr(args, "amp", False):
+            model = AmpForward(model).eval()
+            env["precision"] = "AMP-FP16"
+        print(f"Device {device} | power {env['power']} | {env['precision']} | batch 1 | SHA-256 {fingerprint}", flush=True)
         sample = torch.zeros((1, 3, SIZE[1], SIZE[0]), device=device, dtype=torch.float32)
         sync(device)
         start = time.perf_counter_ns()
